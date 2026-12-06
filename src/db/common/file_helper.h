@@ -154,6 +154,42 @@ class FileHelper {
         seg_path, ailego::StringHelper::Concat("fts.", block_id, ".rocksdb"));
   }
 
+  static std::string MakeFtsCustomPath(const std::string &seg_path,
+                                       uint32_t block_id, uint64_t generation) {
+    return ailego::FileHelper::PathJoin(
+        seg_path, ailego::StringHelper::Concat("fts.", block_id, ".",
+                                               generation, ".zfts"));
+  }
+
+  static std::string MakeFtsRunPath(const std::string &seg_path,
+                                    uint32_t block_id, uint64_t generation) {
+    return ailego::FileHelper::PathJoin(
+        seg_path, ailego::StringHelper::Concat("fts.run.", block_id, ".",
+                                               generation, ".zfts"));
+  }
+
+  static std::string MakeFtsTmpDir(const std::string &seg_path) {
+    return ailego::FileHelper::PathJoin(seg_path, ".fts-tmp");
+  }
+
+  static std::string MakeEpochWalPath(const std::string &seg_path,
+                                      uint64_t epoch) {
+    return ailego::FileHelper::PathJoin(
+        seg_path, ailego::StringHelper::Concat("fts.wal.", epoch, ".wal"));
+  }
+
+  static std::string MakeManagedScalarParentPath(const std::string &seg_path,
+                                                 uint32_t block_id) {
+    return ailego::FileHelper::PathJoin(
+        seg_path, ailego::StringHelper::Concat("fts.scalar.", block_id));
+  }
+
+  static std::string MakeManagedScalarIndexPath(const std::string &seg_path,
+                                                uint32_t block_id) {
+    return ailego::FileHelper::PathJoin(
+        MakeManagedScalarParentPath(seg_path, block_id), "db");
+  }
+
   static const std::string MakeVectorIndexPath(const std::string &path,
                                                const std::string &column,
                                                uint32_t seg_id,

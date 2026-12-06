@@ -14,6 +14,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -21,6 +22,8 @@
 #include <vector>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
+#include "db/common/durable_file.h"
+#include "db/index/column/fts_column/fts_file_lifetime.h"
 #include "db/index/common/meta.h"
 
 namespace zvec {
@@ -139,6 +142,34 @@ class Version {
     return next_segment_id_;
   }
 
+  void set_use_fts_runs(bool v) {
+    use_fts_runs_ = v;
+  }
+  bool use_fts_runs() const {
+    return use_fts_runs_;
+  }
+  void set_prefer_sealed_fts(bool v) {
+    prefer_sealed_fts_ = v;
+  }
+  bool prefer_sealed_fts() const {
+    return prefer_sealed_fts_;
+  }
+  void set_requires_commit_record(bool v) {
+    requires_commit_record_ = v;
+  }
+  bool requires_commit_record() const {
+    return requires_commit_record_;
+  }
+  void set_writing_protocol(uint32_t v) {
+    writing_protocol_ = v;
+  }
+  uint32_t writing_protocol() const {
+    return writing_protocol_;
+  }
+
+  bool uses_custom_fts() const;
+  Version clone() const;
+
  public:
   bool operator==(const Version &other) const {
     if (*schema_ != *other.schema_ ||
@@ -174,6 +205,10 @@ class Version {
   uint32_t delete_snapshot_path_suffix_{0};
 
   SegmentID next_segment_id_{0};
+  bool use_fts_runs_{false};
+  bool prefer_sealed_fts_{false};
+  bool requires_commit_record_{false};
+  uint32_t writing_protocol_{0};
 };
 
 // Wrapper of Current Version
@@ -188,9 +223,35 @@ class VersionManager {
 
  private:
   VersionManager(const std::string &path, const Version &initial_version,
-                 uint64_t version_id = 0);
+                 uint64_t version_id = 0, bool has_current_pointer = false);
 
  public:
+  const std::string &path() const {
+    return path_;
+  }
+
+  fts::FtsRetirementQueue::Pointer fts_retirement() const {
+    return fts_retirement_;
+  }
+
+  bool use_fts_runs() const {
+    std::lock_guard lock(mtx_);
+    return current_version_.use_fts_runs();
+  }
+
+  bool prefer_sealed_fts() const {
+    std::lock_guard lock(mtx_);
+    return current_version_.prefer_sealed_fts();
+  }
+
+  bool requires_recovery() const {
+    return requires_recovery_.load(std::memory_order_acquire);
+  }
+
+  void mark_requires_recovery() {
+    requires_recovery_.store(true, std::memory_order_release);
+  }
+
   Version get_current_version();
 
   // overwrite the current version
@@ -203,6 +264,14 @@ class VersionManager {
   Status remove_persisted_segment_meta(SegmentID id);
 
   Status flush();
+
+  // Atomically persist `candidate` via durable manifest.<id> +
+  // manifest.current.
+  Status commit(const Version &candidate, const DurableFile::Hook &hook = {});
+
+  // Remove unpublished FTS temp dirs, unreferenced .zfts / obsolete epoch WAL
+  // files, stale manifest files, and marked fts.scalar.<id> directories.
+  Status reclaim_unreferenced_files();
 
   void set_id_map_path_suffix(uint32_t suffix) {
     std::lock_guard lock(mtx_);
@@ -235,6 +304,9 @@ class VersionManager {
   mutable std::mutex mtx_;
 
   uint64_t version_id_ = 0;
+  bool has_current_pointer_ = false;
+  std::atomic<bool> requires_recovery_{false};
+  fts::FtsRetirementQueue::Pointer fts_retirement_;
 };
 
 }  // namespace zvec

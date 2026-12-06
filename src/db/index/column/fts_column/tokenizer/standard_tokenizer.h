@@ -39,6 +39,9 @@ class StandardTokenizer : public Tokenizer {
 
   std::vector<Token> tokenize(const std::string &text) const override;
 
+  Status tokenize_to(std::string_view text,
+                     const TokenSink &sink) const override;
+
   const char *name() const override {
     return "standard";
   }

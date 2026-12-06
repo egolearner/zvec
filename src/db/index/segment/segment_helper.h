@@ -84,6 +84,9 @@ struct CompactTask {
   const IndexFilter::Ptr filter_;
   bool forward_use_parquet_;
   int concurrency_;
+  SegmentID final_segment_id_{0};
+  bool prefer_custom_fts_{false};
+  bool enable_mmap_{false};
 
   // output
   SegmentMeta::Ptr output_segment_meta_;
@@ -322,12 +325,16 @@ class SegmentHelper {
   //   - input_segments: ascending min_doc_id, contiguous doc_id range.
   //   - delete_row_id_bitmap: deleted positions in input scan order
   //     (shared with the vector path); empty for pure consolidation.
-  static Status ReduceFts(const CollectionSchema::Ptr &schema,
-                          const std::vector<Segment::Ptr> &input_segments,
-                          const std::string &output_segment_path,
-                          const roaring::Roaring &delete_row_id_bitmap,
-                          std::function<BlockID()> &block_id_generator,
-                          std::vector<BlockMeta> *output_block_metas);
+  static Status ReduceFts(
+      const CollectionSchema::Ptr &schema,
+      const std::vector<Segment::Ptr> &input_segments,
+      const std::string &output_segment_path,
+      const roaring::Roaring &delete_row_id_bitmap,
+      std::function<BlockID()> &block_id_generator,
+      std::vector<BlockMeta> *output_block_metas,
+      SegmentID output_segment_id = 0, uint32_t output_doc_count = 0,
+      bool prefer_custom_fts = false, bool enable_mmap = false,
+      const fts::FtsRetirementQueue::Pointer &fts_retirement = {});
 
   static arrow::Status FilterRecordBatch(
       const std::shared_ptr<arrow::RecordBatch> &batch,

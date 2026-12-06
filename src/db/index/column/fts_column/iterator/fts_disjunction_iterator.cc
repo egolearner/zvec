@@ -14,20 +14,19 @@
 
 #include "fts_disjunction_iterator.h"
 #include <algorithm>
+#include "fts_score_bound.h"
 
 namespace zvec::fts {
 
 namespace {
 
-// Move element at `idx` forward (toward higher indices) to restore sorted
-// order. Only the element at `idx` may be out of place; all other elements
-// must already be sorted.
-inline void sift_forward(std::vector<DocIterator *> &vec, size_t idx) {
-  DocIterator *elem = vec[idx];
-  uint32_t elem_doc = elem->cached_doc_id_;
+template <typename EntryT>
+inline void sift_forward(std::vector<EntryT> &vec, size_t idx) {
+  EntryT elem = vec[idx];
+  const uint32_t elem_doc = elem.iter->cached_doc_id_;
   size_t pos = idx;
-  size_t end = vec.size();
-  while (pos + 1 < end && vec[pos + 1]->cached_doc_id_ < elem_doc) {
+  const size_t end = vec.size();
+  while (pos + 1 < end && vec[pos + 1].iter->cached_doc_id_ < elem_doc) {
     vec[pos] = vec[pos + 1];
     ++pos;
   }
@@ -39,30 +38,33 @@ inline void sift_forward(std::vector<DocIterator *> &vec, size_t idx) {
 DisjunctionIterator::DisjunctionIterator(
     std::vector<DocIteratorPtr> sub_iterators)
     : sub_iterators_(std::move(sub_iterators)) {
-  // Initialize each sub-iterator to its first doc and prepare postings array
   total_cost_ = 0;
-  total_max_score_ = 0.0f;
-  for (auto &iter : sub_iterators_) {
+  ScoreUpperBound total;
+  postings_.reserve(sub_iterators_.size());
+  for (size_t i = 0; i < sub_iterators_.size(); ++i) {
+    auto &iter = sub_iterators_[i];
     total_cost_ += iter->cost();
-    total_max_score_ += iter->cached_max_score_;
+    total.add(iter->cached_max_score_);
     iter->next_doc();
-    postings_.push_back(iter.get());
+    if (!iter->status().ok() && status_.ok()) {
+      status_ = iter->status();
+    }
+    postings_.push_back(Entry{iter.get(), i});
   }
-  // Initial sort to establish sorted order
   resort_postings();
+  total_max_score_ = total.value();
   cached_max_score_ = total_max_score_;
 }
 
 void DisjunctionIterator::set_min_competitive_score(float min_score) {
   min_competitive_score_ = min_score;
+  has_threshold_ = true;
 }
 
-// Re-establish sorted order of postings_ by cached_doc_id_ ascending.
-// Called when multiple iterators may have changed position.
 void DisjunctionIterator::resort_postings() {
   std::sort(postings_.begin(), postings_.end(),
-            [](const DocIterator *a, const DocIterator *b) {
-              return a->cached_doc_id_ < b->cached_doc_id_;
+            [](const Entry &a, const Entry &b) {
+              return a.iter->cached_doc_id_ < b.iter->cached_doc_id_;
             });
 }
 
@@ -75,195 +77,197 @@ uint32_t DisjunctionIterator::next_doc(const zvec::IndexFilter *filter) {
 }
 
 uint32_t DisjunctionIterator::next_doc_impl(const zvec::IndexFilter *filter) {
-  // Advance matched from the previous document
-  for (auto *iter : matching_iterators_) {
-    iter->next_doc();
+  if (!status_.ok()) {
+    cached_doc_id_ = NO_MORE_DOCS;
+    return NO_MORE_DOCS;
+  }
+  for (const auto &e : matching_iterators_) {
+    e.iter->next_doc();
+    if (!e.iter->status().ok()) {
+      status_ = e.iter->status();
+      cached_doc_id_ = NO_MORE_DOCS;
+      return NO_MORE_DOCS;
+    }
   }
   matching_iterators_.clear();
-
-  // Restore sorted order — multiple iterators may have changed
   resort_postings();
 
+  const size_t n = postings_.size();
   while (true) {
-    // 1. postings_ is maintained in sorted order
-
-    if (postings_.empty() || postings_[0]->cached_doc_id_ == NO_MORE_DOCS) {
+    if (n == 0 || postings_[0].iter->cached_doc_id_ == NO_MORE_DOCS) {
       cached_doc_id_ = NO_MORE_DOCS;
       return NO_MORE_DOCS;
     }
 
-    // 2. Find Pivot: accumulate max_score until it reaches the threshold
-    float partial_max_score = 0.0f;
+    // 1. Find WAND pivot using upward-rounded upper bounds.
+    ScoreUpperBound partial;
     size_t pivot_idx = 0;
     bool found_pivot = false;
-    for (; pivot_idx < postings_.size(); ++pivot_idx) {
-      if (postings_[pivot_idx]->cached_doc_id_ == NO_MORE_DOCS) {
+    for (; pivot_idx < n; ++pivot_idx) {
+      if (postings_[pivot_idx].iter->cached_doc_id_ == NO_MORE_DOCS) {
         break;
       }
-      partial_max_score += postings_[pivot_idx]->cached_max_score_;
-      if (partial_max_score >= min_competitive_score_) {
+      partial.add(postings_[pivot_idx].iter->cached_max_score_);
+      if (!has_threshold_ || partial.value() > min_competitive_score_) {
         found_pivot = true;
         break;
       }
     }
-
     if (!found_pivot) {
-      // If all remaining iterators' max_score sum is less than threshold,
-      // no more competitive documents can be produced.
       cached_doc_id_ = NO_MORE_DOCS;
       return NO_MORE_DOCS;
     }
 
-    uint32_t pivot_doc = postings_[pivot_idx]->cached_doc_id_;
+    const uint32_t pivot_doc = postings_[pivot_idx].iter->cached_doc_id_;
+    // Extend pivot_idx across all ties at pivot_doc so postings_[i].doc >
+    // pivot_doc strictly holds for every i > pivot_idx.
+    while (pivot_idx + 1 < n &&
+           postings_[pivot_idx + 1].iter->cached_doc_id_ == pivot_doc) {
+      ++pivot_idx;
+    }
 
-    // 3. Check alignment
-    if (postings_[0]->cached_doc_id_ == pivot_doc) {
-      // 3.1 Filter pushdown: if pivot_doc is filtered, skip it before paying
-      //     for block-max accumulation, matches(), or score(). Advance every
-      //     posting currently sitting at pivot_doc past it, then resort.
-      if (filter && filter->is_filtered(pivot_doc)) {
-        for (size_t i = 0; i < postings_.size(); ++i) {
-          if (postings_[i]->cached_doc_id_ == pivot_doc) {
-            postings_[i]->next_doc();
-          } else {
-            break;  // postings_ is sorted; rest are > pivot_doc
+    // 2. Block-Max WAND pruning (Ding & Suel 2011) BEFORE aligning sub-lists.
+    //    Only iterators in [0..pivot_idx] can match any doc in
+    //    [pivot_doc, next_after - 1].
+    if (has_threshold_ && min_competitive_score_ > 0.0f) {
+      ScoreUpperBound bm_sum;
+      uint32_t min_block_end =
+          (pivot_idx + 1 < n &&
+           postings_[pivot_idx + 1].iter->cached_doc_id_ != NO_MORE_DOCS)
+              ? (postings_[pivot_idx + 1].iter->cached_doc_id_ - 1)
+              : NO_MORE_DOCS;
+      for (size_t i = 0; i <= pivot_idx; ++i) {
+        const auto info = postings_[i].iter->block_max_info_for(pivot_doc);
+        if (!postings_[i].iter->status().ok()) {
+          status_ = postings_[i].iter->status();
+          cached_doc_id_ = NO_MORE_DOCS;
+          return NO_MORE_DOCS;
+        }
+        bm_sum.add(info.block_max_score);
+        if (info.block_last_doc < min_block_end) {
+          min_block_end = info.block_last_doc;
+        }
+      }
+      if (bm_sum.value() <= min_competitive_score_) {
+        if (min_block_end == NO_MORE_DOCS) {
+          cached_doc_id_ = NO_MORE_DOCS;
+          return NO_MORE_DOCS;
+        }
+        const uint32_t skip_target = min_block_end + 1;
+        for (size_t i = 0; i <= pivot_idx; ++i) {
+          if (postings_[i].iter->cached_doc_id_ < skip_target) {
+            postings_[i].iter->advance(skip_target);
+            if (!postings_[i].iter->status().ok()) {
+              status_ = postings_[i].iter->status();
+              cached_doc_id_ = NO_MORE_DOCS;
+              return NO_MORE_DOCS;
+            }
           }
         }
         resort_postings();
         continue;
       }
+    }
 
-      // 3.5 Block-Max WAND pruning (Ding & Suel 2011).
-      //     First accumulate block_max_scores from [0..pivot_idx].
-      //     If already >= threshold, skip the pruning check (fast path).
-      //     Otherwise, lazily include iterators beyond pivot_idx whose
-      //     posting lists may also contain pivot_doc — their block_max_score
-      //     contributions must be counted to avoid underestimating the
-      //     potential score and incorrectly skipping TopK documents.
-      if (min_competitive_score_ > 0.0f) {
-        float block_score_sum = 0.0f;
-        uint32_t min_block_end = NO_MORE_DOCS;
-        bool can_skip = true;
-
-        // Phase 1: accumulate [0..pivot_idx] (always needed)
+    // 3. Check alignment at pivot_doc.
+    if (postings_[0].iter->cached_doc_id_ == pivot_doc) {
+      if (filter && filter->is_filtered(pivot_doc)) {
         for (size_t i = 0; i <= pivot_idx; ++i) {
-          auto info = postings_[i]->block_max_info_for(pivot_doc);
-          block_score_sum += info.block_max_score;
-          if (info.block_last_doc < min_block_end) {
-            min_block_end = info.block_last_doc;
+          postings_[i].iter->next_doc();
+          if (!postings_[i].iter->status().ok()) {
+            status_ = postings_[i].iter->status();
+            cached_doc_id_ = NO_MORE_DOCS;
+            return NO_MORE_DOCS;
           }
         }
-
-        // Phase 2: if [0..pivot_idx] sum is already sufficient, no pruning
-        if (block_score_sum >= min_competitive_score_) {
-          can_skip = false;
-        } else {
-          // Lazily accumulate remaining iterators beyond pivot_idx.
-          // They may also contribute scores for pivot_doc.
-          for (size_t i = pivot_idx + 1; i < postings_.size(); ++i) {
-            if (postings_[i]->cached_doc_id_ == NO_MORE_DOCS) {
-              break;
-            }
-            auto info = postings_[i]->block_max_info_for(pivot_doc);
-            block_score_sum += info.block_max_score;
-            if (info.block_last_doc < min_block_end) {
-              min_block_end = info.block_last_doc;
-            }
-            if (block_score_sum >= min_competitive_score_) {
-              can_skip = false;
-              break;
-            }
-          }
-        }
-
-        if (can_skip && block_score_sum < min_competitive_score_ &&
-            min_block_end != NO_MORE_DOCS) {
-          // All iterators' blocks containing pivot_doc cannot produce a
-          // competitive score. Advance ALL iterators in [0..pivot_idx] past
-          // the smallest block boundary to maximize the jump distance.
-          uint32_t skip_target = min_block_end + 1;
-          for (size_t i = 0; i <= pivot_idx; ++i) {
-            if (postings_[i]->cached_doc_id_ < skip_target) {
-              postings_[i]->advance(skip_target);
-            }
-          }
-          // Multiple iterators changed — full resort
-          resort_postings();
-          continue;
-        }
+        resort_postings();
+        continue;
       }
-
-      // Candidate doc passed block-level check. Collect all matching iterators.
-      for (size_t i = 0; i < postings_.size(); ++i) {
-        if (postings_[i]->cached_doc_id_ == pivot_doc) {
-          matching_iterators_.push_back(postings_[i]);
-        } else {
-          break;  // because postings_ is sorted by cached_doc_id_
-        }
+      for (size_t i = 0; i <= pivot_idx; ++i) {
+        matching_iterators_.push_back(postings_[i]);
+      }
+      // Restore original AST clause order for deterministic FP32 score sum.
+      if (matching_iterators_.size() > 1) {
+        std::sort(matching_iterators_.begin(), matching_iterators_.end(),
+                  [](const Entry &a, const Entry &b) {
+                    return a.orig_idx < b.orig_idx;
+                  });
       }
       cached_doc_id_ = pivot_doc;
       return pivot_doc;
-    } else {
-      // 4. Iterator Jumping: advance the iterator with the smallest doc_id
-      // to at least the pivot's doc_id. This bypasses scoring and checking
-      // for all documents smaller than pivot_doc!
-      // Only postings_[0] changed — use sift_forward instead of full sort.
-      postings_[0]->advance(pivot_doc);
-      sift_forward(postings_, 0);
     }
+
+    // 4. Advance the iterator with the smallest doc_id toward pivot_doc.
+    postings_[0].iter->advance(pivot_doc);
+    if (!postings_[0].iter->status().ok()) {
+      status_ = postings_[0].iter->status();
+      cached_doc_id_ = NO_MORE_DOCS;
+      return NO_MORE_DOCS;
+    }
+    sift_forward(postings_, 0);
   }
 }
 
 uint32_t DisjunctionIterator::advance(uint32_t target) {
-  // Clear pending matches as they will be re-advanced below
   matching_iterators_.clear();
-
-  for (auto *iter : postings_) {
-    if (iter->cached_doc_id_ < target) {
-      iter->advance(target);
-    }
-  }
-
-  // Bypass the WAND loop — advance() is a seek operation that must not
-  // apply competitive-score pruning.  When this DisjunctionIterator serves
-  // as a should clause, the caller (ConjunctionIterator::score()) relies on
-  // advance() returning target if it exists; WAND block-max pruning would
-  // incorrectly skip target and silently lose the should score.
-  resort_postings();
-
-  if (postings_.empty() || postings_[0]->cached_doc_id_ == NO_MORE_DOCS) {
+  if (!status_.ok()) {
     cached_doc_id_ = NO_MORE_DOCS;
     return NO_MORE_DOCS;
   }
-
-  uint32_t doc = postings_[0]->cached_doc_id_;
+  for (auto &e : postings_) {
+    if (e.iter->cached_doc_id_ < target) {
+      e.iter->advance(target);
+      if (!e.iter->status().ok()) {
+        status_ = e.iter->status();
+        cached_doc_id_ = NO_MORE_DOCS;
+        return NO_MORE_DOCS;
+      }
+    }
+  }
+  resort_postings();
+  if (postings_.empty() || postings_[0].iter->cached_doc_id_ == NO_MORE_DOCS) {
+    cached_doc_id_ = NO_MORE_DOCS;
+    return NO_MORE_DOCS;
+  }
+  const uint32_t doc = postings_[0].iter->cached_doc_id_;
   for (size_t i = 0; i < postings_.size(); ++i) {
-    if (postings_[i]->cached_doc_id_ == doc) {
+    if (postings_[i].iter->cached_doc_id_ == doc) {
       matching_iterators_.push_back(postings_[i]);
     } else {
       break;
     }
+  }
+  if (matching_iterators_.size() > 1) {
+    std::sort(
+        matching_iterators_.begin(), matching_iterators_.end(),
+        [](const Entry &a, const Entry &b) { return a.orig_idx < b.orig_idx; });
   }
   cached_doc_id_ = doc;
   return doc;
 }
 
 bool DisjunctionIterator::matches() {
-  // At least one matching sub-iterator must pass phase-2 verification
-  for (DocIterator *iter : matching_iterators_) {
-    if (iter->matches()) {
+  for (const auto &e : matching_iterators_) {
+    if (e.iter->matches()) {
       return true;
+    }
+    if (!e.iter->status().ok()) {
+      status_ = e.iter->status();
+      return false;
     }
   }
   return false;
 }
 
 float DisjunctionIterator::score() {
-  // Sum scores of all matching sub-iterators that pass phase-2 verification
   float total = 0.0f;
-  for (DocIterator *iter : matching_iterators_) {
-    if (iter->matches()) {
-      total += iter->score();
+  for (const auto &e : matching_iterators_) {
+    if (e.iter->matches()) {
+      total += e.iter->score();
+    }
+    if (!e.iter->status().ok()) {
+      status_ = e.iter->status();
+      return 0.0f;
     }
   }
   return total;

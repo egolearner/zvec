@@ -1038,4 +1038,52 @@ std::vector<Token> StandardTokenizer::tokenize(const std::string &text) const {
   return tokens;
 }
 
+Status StandardTokenizer::tokenize_to(std::string_view text,
+                                      const TokenSink &sink) const {
+  // Fast zero-allocation path for plain ASCII without UAX #29 joiners.
+  const auto *p = reinterpret_cast<const uint8_t *>(text.data());
+  const size_t n = text.size();
+  bool fast_ascii = true;
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t c = p[i];
+    if (c >= 0x80 || c == '\'' || c == ',' || c == '.' || c == ':' ||
+        c == ';' || c == '_' || c == '"') {
+      fast_ascii = false;
+      break;
+    }
+  }
+  if (!fast_ascii) {
+    return Tokenizer::tokenize_to(text, sink);
+  }
+  auto is_alnum = [](uint8_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9');
+  };
+  uint32_t position = 0;
+  size_t i = 0;
+  while (i < n) {
+    while (i < n && !is_alnum(p[i])) {
+      ++i;
+    }
+    if (i >= n) {
+      break;
+    }
+    const size_t start = i;
+    while (i < n && is_alnum(p[i])) {
+      ++i;
+    }
+    size_t seg = start;
+    while (seg < i) {
+      const size_t len = std::min<size_t>(i - seg, max_token_length_);
+      auto s =
+          sink(text.substr(seg, len), static_cast<uint32_t>(seg), position++);
+      if (!s.ok()) {
+        return s;
+      }
+      seg += len;
+    }
+  }
+  return Status::OK();
+}
+
 }  // namespace zvec::fts

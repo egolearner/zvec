@@ -60,7 +60,7 @@ class IDMap {
 
   Status upsert(const std::string &key, uint64_t doc_id);
 
-  void remove(const std::string &key);
+  Status remove(const std::string &key);
 
   bool has(const std::string &key, uint64_t *doc_id = nullptr) const;
 

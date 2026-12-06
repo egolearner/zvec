@@ -53,6 +53,25 @@ class ConjunctionIterator : public DocIterator {
     min_competitive_score_ = min_score;
   }
 
+  Status status() const override {
+    for (const auto &it : must_iterators_) {
+      if (!it->status().ok()) {
+        return it->status();
+      }
+    }
+    for (const auto &it : must_not_iterators_) {
+      if (!it->status().ok()) {
+        return it->status();
+      }
+    }
+    for (const auto &it : should_iterators_) {
+      if (!it->status().ok()) {
+        return it->status();
+      }
+    }
+    return Status::OK();
+  }
+
  private:
   // Try to find the next doc_id where all must iterators agree,
   // starting from the lead iterator's current position.

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "tokenizer_factory.h"
+#include <cstring>
 #include <zvec/ailego/encoding/json/mod_json_plus.h>
 #include <zvec/ailego/logger/logger.h>
 #include "ascii_folding_token_filter.h"
@@ -106,6 +107,67 @@ std::vector<Token> TokenizerPipeline::process(const std::string &text) const {
     tokens = filter->filter(std::move(tokens));
   }
   return tokens;
+}
+
+Status TokenizerPipeline::analyze_to(std::string_view text,
+                                     const TokenSink &sink) const {
+  if (filters_.empty()) {
+    return tokenizer_->tokenize_to(text, sink);
+  }
+  if (filters_.size() == 1 &&
+      std::strcmp(filters_[0]->name(), "lowercase") == 0) {
+    char stack_buf[256];
+    std::string heap_buf;
+    const auto &lc_filter = filters_[0];
+    return tokenizer_->tokenize_to(
+        text,
+        [&](std::string_view tok, uint32_t offset, uint32_t pos) -> Status {
+          bool needs_upper = false;
+          bool non_ascii = false;
+          for (unsigned char c : tok) {
+            if (c >= 0x80) {
+              non_ascii = true;
+              break;
+            }
+            if (c >= 'A' && c <= 'Z') {
+              needs_upper = true;
+            }
+          }
+          if (!non_ascii) {
+            if (!needs_upper) {
+              return sink(tok, offset, pos);
+            }
+            char *dst = stack_buf;
+            if (tok.size() > sizeof(stack_buf)) {
+              heap_buf.resize(tok.size());
+              dst = heap_buf.data();
+            }
+            for (size_t i = 0; i < tok.size(); ++i) {
+              unsigned char c = static_cast<unsigned char>(tok[i]);
+              dst[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c + 32) : c);
+            }
+            return sink(std::string_view(dst, tok.size()), offset, pos);
+          }
+          std::vector<Token> one;
+          one.push_back(Token{std::string(tok), offset, pos});
+          one = lc_filter->filter(std::move(one));
+          for (const auto &out_tok : one) {
+            auto s = sink(out_tok.text, out_tok.offset, out_tok.position);
+            if (!s.ok()) {
+              return s;
+            }
+          }
+          return Status::OK();
+        });
+  }
+  auto tokens = process(std::string(text));
+  for (const auto &tok : tokens) {
+    auto s = sink(tok.text, tok.offset, tok.position);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return Status::OK();
 }
 
 Status TokenizerFactory::create_tokenizer(const std::string &tokenizer_name,

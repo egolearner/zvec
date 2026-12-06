@@ -15,13 +15,18 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <zvec/ailego/encoding/json/mod_json_plus.h>
 #include <zvec/db/status.h>
 
 namespace zvec::fts {
+
+using TokenSink =
+    std::function<Status(std::string_view text, uint32_t offset, uint32_t pos)>;
 
 /*! A single token in the tokenization result
  */
@@ -54,6 +59,21 @@ class Tokenizer {
    * order
    */
   virtual std::vector<Token> tokenize(const std::string &text) const = 0;
+
+  /*! Stream tokens directly to \p sink to avoid intermediate allocations.
+   *  Default implementation delegates to tokenize().
+   */
+  virtual Status tokenize_to(std::string_view text,
+                             const TokenSink &sink) const {
+    auto tokens = tokenize(std::string(text));
+    for (const auto &tok : tokens) {
+      auto s = sink(tok.text, tok.offset, tok.position);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+    return Status::OK();
+  }
 
   /*! Return tokenizer name
    */

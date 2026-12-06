@@ -19,6 +19,8 @@
     defined(_M_IX86)
 #include "bitpacked_simd_avx2.h"
 #include "bitpacked_simd_sse41.h"
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include "bitpacked_simd_neon.h"
 #endif
 
 namespace zvec::fts::simd {
@@ -43,6 +45,13 @@ static DispatchTable init_dispatch() {
     t.find_first_ge = sse41_find_first_ge;
     return t;
   }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  t.max_128 = neon_max_128;
+  t.pack_uint32_128 = neon_pack_uint32_128;
+  t.unpack_uint32_128 = neon_unpack_uint32_128;
+  t.prefix_sum_128 = neon_prefix_sum_128;
+  t.find_first_ge = neon_find_first_ge;
+  return t;
 #endif
   t.max_128 = scalar_max_128;
   t.pack_uint32_128 = scalar_pack_uint32_128;

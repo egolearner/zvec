@@ -81,6 +81,10 @@ struct ZVEC_AILEGO_API FileHelper {
   //! Change the name or location of a file
   static bool RenameFile(const char *oldpath, const char *newpath);
 
+  //! Atomically rename a file without replacing an existing destination
+  static bool RenameNoReplace(const std::string &path,
+                              const std::string &destination);
+
   //! Make directories' path
   static bool MakePath(const char *path);
 

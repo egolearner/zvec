@@ -13,12 +13,18 @@
 // limitations under the License.
 
 #include "db/index/common/manifest_codec.h"
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <zvec/ailego/hash/crc32c.h>
+#include "db/index/column/fts_column/fts_active_buffer.h"
+#include "db/index/column/fts_column/fts_format.h"
 #include "db/index/common/manifest/pb_wire.h"
 #include "db/index/common/manifest_enum.h"
 #include "db/index/common/type_helper.h"
@@ -136,7 +142,34 @@ constexpr uint32_t kMinDocId = 3;
 constexpr uint32_t kMaxDocId = 4;
 constexpr uint32_t kDocCount = 5;
 constexpr uint32_t kColumns = 6;
+constexpr uint32_t kFtsBase = 7;
+constexpr uint32_t kFtsWriting = 8;
+constexpr uint32_t kManagedScalarDirectory = 9;
 }  // namespace f_block
+namespace f_fts_base {
+constexpr uint32_t kFormatVersion = 1;
+constexpr uint32_t kMinReaderVersion = 2;
+constexpr uint32_t kRequiredFeatures = 3;
+constexpr uint32_t kBaseId = 4;
+constexpr uint32_t kGeneration = 5;
+constexpr uint32_t kRowCount = 6;
+constexpr uint32_t kMetadataDigest = 7;
+}  // namespace f_fts_base
+namespace f_fts_run {
+constexpr uint32_t kId = 1;
+constexpr uint32_t kMetadataDigest = 2;
+constexpr uint32_t kGeneration = 3;
+constexpr uint32_t kFileSize = 4;
+constexpr uint32_t kParentBegin = 5;
+constexpr uint32_t kRows = 6;
+}  // namespace f_fts_run
+namespace f_fts_writing {
+constexpr uint32_t kWalEpoch = 1;
+constexpr uint32_t kRowFrontier = 2;
+constexpr uint32_t kSchemaIdentity = 3;
+constexpr uint32_t kWriterId = 4;
+constexpr uint32_t kRuns = 5;
+}  // namespace f_fts_writing
 namespace f_segment {
 constexpr uint32_t kSegmentId = 1;
 constexpr uint32_t kPersistedBlocks = 2;
@@ -152,7 +185,235 @@ constexpr uint32_t kWritingSegmentMeta = 5;
 constexpr uint32_t kIdMapPathSuffix = 6;
 constexpr uint32_t kDeleteSnapshotPathSuffix = 7;
 constexpr uint32_t kNextSegmentId = 8;
+constexpr uint32_t kUseFtsRuns = 9;
+constexpr uint32_t kPreferSealedFts = 10;
+constexpr uint32_t kRequiresCommitRecord = 11;
+constexpr uint32_t kWritingProtocol = 12;
 }  // namespace f_manifest
+
+constexpr char kEnvelopeMagic[6] = {'\0', 'Z', 'M', 'F', 'T', 'S'};
+constexpr uint16_t kEnvelopeVersion = 1;
+constexpr size_t kEnvelopeHeaderBytes = 16;
+constexpr size_t kEnvelopeFooterBytes = 4;
+
+template <size_t N>
+std::string_view ArrayView(const std::array<uint8_t, N> &a) {
+  return std::string_view(reinterpret_cast<const char *>(a.data()), N);
+}
+
+template <size_t N>
+bool CopyFixed(std::string_view src, std::array<uint8_t, N> *dst) {
+  if (src.size() != N) {
+    return false;
+  }
+  std::memcpy(dst->data(), src.data(), N);
+  return true;
+}
+
+void EncodeFtsBase(const FtsBaseDescriptor &d, std::string *out) {
+  Writer w(out);
+  w.put_varint(f_fts_base::kFormatVersion, d.format_version);
+  w.put_varint(f_fts_base::kMinReaderVersion, d.minimum_reader_version);
+  w.put_varint(f_fts_base::kRequiredFeatures, d.required_features);
+  w.put_message(f_fts_base::kBaseId, ArrayView(d.base_id));
+  w.put_varint(f_fts_base::kGeneration, d.generation);
+  w.put_varint(f_fts_base::kRowCount, d.row_count);
+  w.put_message(f_fts_base::kMetadataDigest, ArrayView(d.metadata_digest));
+}
+
+bool DecodeFtsBase(std::string_view buf, FtsBaseDescriptor *d) {
+  bool has_id = false;
+  bool has_digest = false;
+  Reader r(buf);
+  while (r.next()) {
+    switch (r.field()) {
+      case f_fts_base::kFormatVersion:
+        d->format_version = r.uint32_value();
+        break;
+      case f_fts_base::kMinReaderVersion:
+        d->minimum_reader_version = r.uint32_value();
+        break;
+      case f_fts_base::kRequiredFeatures:
+        d->required_features = r.varint();
+        break;
+      case f_fts_base::kBaseId:
+        has_id = CopyFixed(r.bytes(), &d->base_id);
+        if (!has_id) {
+          return false;
+        }
+        break;
+      case f_fts_base::kGeneration:
+        d->generation = r.varint();
+        break;
+      case f_fts_base::kRowCount:
+        d->row_count = r.uint32_value();
+        break;
+      case f_fts_base::kMetadataDigest:
+        has_digest = CopyFixed(r.bytes(), &d->metadata_digest);
+        if (!has_digest) {
+          return false;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return r.ok() && has_id && has_digest && d->format_version != 0;
+}
+
+void EncodeFtsRun(const FtsRunDescriptor &run, std::string *out) {
+  Writer w(out);
+  w.put_message(f_fts_run::kId, ArrayView(run.id));
+  w.put_message(f_fts_run::kMetadataDigest, ArrayView(run.metadata_digest));
+  w.put_varint(f_fts_run::kGeneration, run.generation);
+  w.put_varint(f_fts_run::kFileSize, run.file_size);
+  w.put_varint(f_fts_run::kParentBegin, run.parent_begin);
+  w.put_varint(f_fts_run::kRows, run.rows);
+}
+
+bool DecodeFtsRun(std::string_view buf, FtsRunDescriptor *run) {
+  bool has_id = false;
+  bool has_digest = false;
+  Reader r(buf);
+  while (r.next()) {
+    switch (r.field()) {
+      case f_fts_run::kId:
+        has_id = CopyFixed(r.bytes(), &run->id);
+        if (!has_id) {
+          return false;
+        }
+        break;
+      case f_fts_run::kMetadataDigest:
+        has_digest = CopyFixed(r.bytes(), &run->metadata_digest);
+        if (!has_digest) {
+          return false;
+        }
+        break;
+      case f_fts_run::kGeneration:
+        run->generation = r.varint();
+        break;
+      case f_fts_run::kFileSize:
+        run->file_size = r.varint();
+        break;
+      case f_fts_run::kParentBegin:
+        run->parent_begin = r.uint32_value();
+        break;
+      case f_fts_run::kRows:
+        run->rows = r.uint32_value();
+        break;
+      default:
+        break;
+    }
+  }
+  return r.ok() && has_id && has_digest && run->rows > 0;
+}
+
+void EncodeFtsWriting(const FtsWritingDescriptor &d, std::string *out) {
+  Writer w(out);
+  w.put_varint(f_fts_writing::kWalEpoch, d.wal_epoch);
+  w.put_varint(f_fts_writing::kRowFrontier, d.row_frontier);
+  w.put_message(f_fts_writing::kSchemaIdentity, ArrayView(d.schema_identity));
+  w.put_message(f_fts_writing::kWriterId, ArrayView(d.writer_id));
+  for (const auto &run : d.runs) {
+    std::string payload;
+    EncodeFtsRun(run, &payload);
+    w.put_message(f_fts_writing::kRuns, payload);
+  }
+}
+
+bool DecodeFtsWriting(std::string_view buf, FtsWritingDescriptor *d) {
+  bool has_schema = false;
+  bool has_writer = false;
+  Reader r(buf);
+  while (r.next()) {
+    switch (r.field()) {
+      case f_fts_writing::kWalEpoch:
+        d->wal_epoch = r.varint();
+        break;
+      case f_fts_writing::kRowFrontier:
+        d->row_frontier = r.uint32_value();
+        break;
+      case f_fts_writing::kSchemaIdentity:
+        has_schema = CopyFixed(r.bytes(), &d->schema_identity);
+        if (!has_schema) {
+          return false;
+        }
+        break;
+      case f_fts_writing::kWriterId:
+        has_writer = CopyFixed(r.bytes(), &d->writer_id);
+        if (!has_writer) {
+          return false;
+        }
+        break;
+      case f_fts_writing::kRuns: {
+        if (d->runs.size() >= FtsWritingDescriptor::kMaxRuns) {
+          return false;
+        }
+        FtsRunDescriptor run;
+        if (!DecodeFtsRun(r.bytes(), &run)) {
+          return false;
+        }
+        d->runs.push_back(std::move(run));
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  if (!r.ok() || !has_schema || !has_writer) {
+    return false;
+  }
+  uint64_t expected = 0;
+  for (const auto &run : d->runs) {
+    if (run.parent_begin != expected ||
+        uint64_t{run.parent_begin} + run.rows > d->row_frontier) {
+      return false;
+    }
+    expected += run.rows;
+  }
+  return expected == d->row_frontier;
+}
+
+bool SegmentHasCustomFts(const SegmentMeta &meta) {
+  for (const auto &b : meta.persisted_blocks()) {
+    if (b.fts_base_.has_value() || b.fts_writing_.has_value() ||
+        b.managed_scalar_directory_) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool NeedsEnvelope(const ManifestData &data) {
+  if (data.use_fts_runs || data.prefer_sealed_fts ||
+      data.requires_commit_record || data.writing_protocol != 0) {
+    return true;
+  }
+  if (data.writing_segment_meta &&
+      SegmentHasCustomFts(*data.writing_segment_meta)) {
+    return true;
+  }
+  for (const auto &s : data.persisted_segment_metas) {
+    if (s && SegmentHasCustomFts(*s)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ValidateBlockDescriptors(const SegmentMeta &meta) {
+  for (const auto &b : meta.persisted_blocks()) {
+    if (b.fts_base_.has_value() && b.fts_writing_.has_value()) {
+      return false;
+    }
+    if (b.fts_base_.has_value() &&
+        (b.fts_base_->minimum_reader_version > fts::format::kContainerVersion ||
+         b.fts_base_->required_features != 0)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 //! Mirror of proto BaseIndexParams, shared by all vector index params.
 struct BaseParams {
@@ -878,10 +1139,22 @@ void ManifestCodec::EncodeBlockMeta(const BlockMeta &meta, std::string *out) {
   for (const auto &column : meta.columns()) {
     w.add_string(f_block::kColumns, column);
   }
+  if (meta.fts_base_.has_value()) {
+    std::string payload;
+    EncodeFtsBase(*meta.fts_base_, &payload);
+    w.put_message(f_block::kFtsBase, payload);
+  }
+  if (meta.fts_writing_.has_value()) {
+    std::string payload;
+    EncodeFtsWriting(*meta.fts_writing_, &payload);
+    w.put_message(f_block::kFtsWriting, payload);
+  }
+  w.put_bool(f_block::kManagedScalarDirectory, meta.managed_scalar_directory_);
 }
 
 BlockMeta::Ptr ManifestCodec::DecodeBlockMeta(std::string_view buf) {
   auto meta = std::make_shared<BlockMeta>();
+  bool invalid = false;
   Reader r(buf);
   while (r.next()) {
     switch (r.field()) {
@@ -904,9 +1177,34 @@ BlockMeta::Ptr ManifestCodec::DecodeBlockMeta(std::string_view buf) {
       case f_block::kColumns:
         meta->add_column(r.string_value());
         break;
+      case f_block::kFtsBase: {
+        FtsBaseDescriptor d;
+        if (!DecodeFtsBase(r.bytes(), &d)) {
+          invalid = true;
+        } else {
+          meta->fts_base_ = std::move(d);
+        }
+        break;
+      }
+      case f_block::kFtsWriting: {
+        FtsWritingDescriptor d;
+        if (!DecodeFtsWriting(r.bytes(), &d)) {
+          invalid = true;
+        } else {
+          meta->fts_writing_ = std::move(d);
+        }
+        break;
+      }
+      case f_block::kManagedScalarDirectory:
+        meta->managed_scalar_directory_ = r.bool_value();
+        break;
       default:
         break;
     }
+  }
+  if (invalid || !r.ok() ||
+      (meta->fts_base_.has_value() && meta->fts_writing_.has_value())) {
+    return nullptr;
   }
   return meta;
 }
@@ -938,12 +1236,22 @@ SegmentMeta::Ptr ManifestCodec::DecodeSegmentMeta(std::string_view buf) {
       case f_segment::kSegmentId:
         meta->set_id(r.uint32_value());
         break;
-      case f_segment::kPersistedBlocks:
-        meta->add_persisted_block(*DecodeBlockMeta(r.bytes()));
+      case f_segment::kPersistedBlocks: {
+        auto b = DecodeBlockMeta(r.bytes());
+        if (!b) {
+          return nullptr;
+        }
+        meta->add_persisted_block(*b);
         break;
-      case f_segment::kWritingForwardBlock:
-        meta->set_writing_forward_block(*DecodeBlockMeta(r.bytes()));
+      }
+      case f_segment::kWritingForwardBlock: {
+        auto b = DecodeBlockMeta(r.bytes());
+        if (!b) {
+          return nullptr;
+        }
+        meta->set_writing_forward_block(*b);
         break;
+      }
       case f_segment::kIndexedVectorFields:
         meta->add_indexed_vector_field(r.string_value());
         break;
@@ -954,8 +1262,37 @@ SegmentMeta::Ptr ManifestCodec::DecodeSegmentMeta(std::string_view buf) {
   return meta;
 }
 
+std::array<uint8_t, 32> ManifestCodec::SchemaIdentity(
+    const CollectionSchema &schema) {
+  std::vector<const FieldSchema *> fts_fields;
+  for (const auto &f : schema.fields()) {
+    if (f && f->index_type() == IndexType::FTS) {
+      fts_fields.push_back(f.get());
+    }
+  }
+  std::sort(fts_fields.begin(), fts_fields.end(),
+            [](const FieldSchema *a, const FieldSchema *b) {
+              return a->name() < b->name();
+            });
+  std::string raw;
+  fts::format::AppendVarint(fts_fields.size(), &raw);
+  for (const auto *f : fts_fields) {
+    fts::format::AppendVarint(f->name().size(), &raw);
+    raw.append(f->name());
+    fts::format::AppendVarint(static_cast<uint64_t>(f->data_type()), &raw);
+    raw.push_back(f->nullable() ? '\1' : '\0');
+    const std::string id = fts::MakeFtsAnalysisIdentity(*f);
+    fts::format::AppendVarint(id.size(), &raw);
+    raw.append(id);
+  }
+  return fts::format::ComputeSha256(raw);
+}
+
 Status ManifestCodec::Encode(const ManifestData &data, std::string *out) {
-  Writer w(out);
+  const bool envelope = NeedsEnvelope(data);
+  std::string body_buf;
+  std::string *target = envelope ? &body_buf : out;
+  Writer w(target);
   w.put_varint(f_manifest::kVersion, data.version);
   if (data.schema) {
     std::string payload;
@@ -967,11 +1304,17 @@ Status ManifestCodec::Encode(const ManifestData &data, std::string *out) {
     if (!meta) {
       continue;
     }
+    if (!ValidateBlockDescriptors(*meta)) {
+      return Status::InvalidArgument("Invalid FTS block descriptor");
+    }
     std::string payload;
     EncodeSegmentMeta(*meta, &payload);
     w.put_message(f_manifest::kPersistedSegmentMetas, payload);
   }
   if (data.writing_segment_meta) {
+    if (!ValidateBlockDescriptors(*data.writing_segment_meta)) {
+      return Status::InvalidArgument("Invalid writing FTS block descriptor");
+    }
     std::string payload;
     EncodeSegmentMeta(*data.writing_segment_meta, &payload);
     w.put_message(f_manifest::kWritingSegmentMeta, payload);
@@ -980,10 +1323,54 @@ Status ManifestCodec::Encode(const ManifestData &data, std::string *out) {
   w.put_varint(f_manifest::kDeleteSnapshotPathSuffix,
                data.delete_snapshot_path_suffix);
   w.put_varint(f_manifest::kNextSegmentId, data.next_segment_id);
+  w.put_bool(f_manifest::kUseFtsRuns, data.use_fts_runs);
+  w.put_bool(f_manifest::kPreferSealedFts, data.prefer_sealed_fts);
+  w.put_bool(f_manifest::kRequiresCommitRecord, data.requires_commit_record);
+  w.put_varint(f_manifest::kWritingProtocol, data.writing_protocol);
+  if (envelope) {
+    if (body_buf.size() > UINT32_MAX) {
+      return Status::InternalError("Manifest exceeds 4 GiB limit");
+    }
+    const size_t start = out->size();
+    out->reserve(start + kEnvelopeHeaderBytes + body_buf.size() +
+                 kEnvelopeFooterBytes);
+    out->append(kEnvelopeMagic, sizeof(kEnvelopeMagic));
+    fts::format::AppendU16(kEnvelopeVersion, out);
+    fts::format::AppendU32(0u, out);
+    fts::format::AppendU32(static_cast<uint32_t>(body_buf.size()), out);
+    out->append(body_buf);
+    const uint32_t crc = ailego::Crc32c::Hash(
+        out->data() + start, kEnvelopeHeaderBytes + body_buf.size(), 0);
+    fts::format::AppendU32(crc, out);
+  }
   return Status::OK();
 }
 
 Status ManifestCodec::Decode(std::string_view buf, ManifestData *data) {
+  if (!buf.empty() && buf[0] == '\0') {
+    if (buf.size() < kEnvelopeHeaderBytes + kEnvelopeFooterBytes ||
+        std::memcmp(buf.data(), kEnvelopeMagic, sizeof(kEnvelopeMagic)) != 0) {
+      return Status::InternalError("Malformed manifest envelope header");
+    }
+    const auto *raw = reinterpret_cast<const uint8_t *>(buf.data());
+    const uint16_t ver = fts::format::GetU16(raw + 6);
+    const uint32_t flags = fts::format::GetU32(raw + 8);
+    const uint32_t len = fts::format::GetU32(raw + 12);
+    if (ver != kEnvelopeVersion || flags != 0) {
+      return Status::NotSupported("Unsupported manifest envelope version");
+    }
+    if (buf.size() != kEnvelopeHeaderBytes + len + kEnvelopeFooterBytes) {
+      return Status::InternalError("Manifest envelope length mismatch");
+    }
+    const uint32_t expected_crc =
+        fts::format::GetU32(raw + kEnvelopeHeaderBytes + len);
+    const uint32_t actual_crc =
+        ailego::Crc32c::Hash(buf.data(), kEnvelopeHeaderBytes + len, 0);
+    if (actual_crc != expected_crc) {
+      return Status::InternalError("Manifest envelope checksum mismatch");
+    }
+    buf = buf.substr(kEnvelopeHeaderBytes, len);
+  }
   Reader r(buf);
   while (r.next()) {
     switch (r.field()) {
@@ -996,12 +1383,23 @@ Status ManifestCodec::Decode(std::string_view buf, ManifestData *data) {
       case f_manifest::kEnableMmap:
         data->enable_mmap = r.bool_value();
         break;
-      case f_manifest::kPersistedSegmentMetas:
-        data->persisted_segment_metas.push_back(DecodeSegmentMeta(r.bytes()));
+      case f_manifest::kPersistedSegmentMetas: {
+        auto sm = DecodeSegmentMeta(r.bytes());
+        if (!sm || !ValidateBlockDescriptors(*sm)) {
+          return Status::InternalError("Malformed segment meta in manifest");
+        }
+        data->persisted_segment_metas.push_back(std::move(sm));
         break;
-      case f_manifest::kWritingSegmentMeta:
-        data->writing_segment_meta = DecodeSegmentMeta(r.bytes());
+      }
+      case f_manifest::kWritingSegmentMeta: {
+        auto sm = DecodeSegmentMeta(r.bytes());
+        if (!sm || !ValidateBlockDescriptors(*sm)) {
+          return Status::InternalError(
+              "Malformed writing segment meta in manifest");
+        }
+        data->writing_segment_meta = std::move(sm);
         break;
+      }
       case f_manifest::kIdMapPathSuffix:
         data->id_map_path_suffix = r.uint32_value();
         break;
@@ -1010,6 +1408,21 @@ Status ManifestCodec::Decode(std::string_view buf, ManifestData *data) {
         break;
       case f_manifest::kNextSegmentId:
         data->next_segment_id = r.uint32_value();
+        break;
+      case f_manifest::kUseFtsRuns:
+        data->use_fts_runs = r.bool_value();
+        break;
+      case f_manifest::kPreferSealedFts:
+        data->prefer_sealed_fts = r.bool_value();
+        break;
+      case f_manifest::kRequiresCommitRecord:
+        data->requires_commit_record = r.bool_value();
+        break;
+      case f_manifest::kWritingProtocol:
+        data->writing_protocol = r.uint32_value();
+        if (data->writing_protocol > 1) {
+          return Status::NotSupported("Unsupported FTS writing protocol");
+        }
         break;
       default:
         break;

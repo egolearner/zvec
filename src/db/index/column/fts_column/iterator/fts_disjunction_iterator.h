@@ -44,8 +44,15 @@ class DisjunctionIterator : public DocIterator {
   //! Documents whose total max_score sum falls below this threshold
   //! are skipped without exact scoring.
   void set_min_competitive_score(float min_score) override;
+  Status status() const override {
+    return status_;
+  }
 
  private:
+  struct Entry {
+    DocIterator *iter{nullptr};
+    size_t orig_idx{0};
+  };
   void resort_postings();
 
   //! Unified WAND loop body. \p filter may be null (no-filter fast path).
@@ -53,11 +60,13 @@ class DisjunctionIterator : public DocIterator {
 
  private:
   std::vector<DocIteratorPtr> sub_iterators_;  // Owns the sub-iterators
-  std::vector<DocIterator *> postings_;  // Pointers for fast sorting (WAND)
-  std::vector<DocIterator *> matching_iterators_;  // Current doc matches
+  std::vector<Entry> postings_;                // Sorted by doc_id (WAND)
+  std::vector<Entry> matching_iterators_;      // Current doc matches
   float min_competitive_score_{0.0f};
+  bool has_threshold_{false};
   uint64_t total_cost_{0};
   float total_max_score_{0.0f};
+  Status status_;
 };
 
 }  // namespace zvec::fts

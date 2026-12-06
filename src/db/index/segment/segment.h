@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -74,13 +75,19 @@ class Segment {
                                    const VersionManager::Ptr &version_manager,
                                    const SegmentOptions &options);
 
+  struct WalReplayHooks {
+    std::function<void()> before_replay;
+    std::function<void(uint64_t)> after_record;
+  };
+
   static Result<Ptr> Open(const std::string &path,
                           const CollectionSchema &schema,
                           const SegmentMeta &segment_meta,
                           const IDMap::Ptr &id_map,
                           const DeleteStore::Ptr &delete_store,
                           const VersionManager::Ptr &version_manager,
-                          const SegmentOptions &options);
+                          const SegmentOptions &options,
+                          const WalReplayHooks *replay_hooks = nullptr);
 
   virtual SegmentID id() const = 0;
 
@@ -225,6 +232,56 @@ class Segment {
   // caller hold segment shared_ptr for segment handle the indexer's lifetime
   virtual fts::FtsColumnIndexerPtr get_fts_indexer(
       const std::string &field_name) const = 0;
+
+  virtual bool has_custom_fts() const {
+    return false;
+  }
+
+  virtual bool has_legacy_fts() const {
+    return false;
+  }
+
+  virtual Result<fts::FtsFieldSource::Ptr> open_fts_merge_source(
+      const FieldSchema &field) const {
+    (void)field;
+    return tl::make_unexpected(
+        Status::NotSupported("open_fts_merge_source not implemented"));
+  }
+
+  virtual Status migrate_fts_to_custom(SegmentMeta::Ptr *new_segment_meta,
+                                       FtsIndexer::Ptr *output_fts_indexer) {
+    (void)new_segment_meta;
+    (void)output_fts_indexer;
+    return Status::NotSupported("migrate_fts_to_custom not implemented");
+  }
+
+  virtual Result<std::unique_ptr<fts::PreparedFtsDocument>> prepare_fts_doc(
+      const Doc &doc) {
+    (void)doc;
+    return std::unique_ptr<fts::PreparedFtsDocument>{};
+  }
+
+  virtual void recycle_fts_doc(std::unique_ptr<fts::PreparedFtsDocument> doc) {
+    (void)doc;
+  }
+
+  virtual Status insert_prepared(
+      Doc &doc, std::unique_ptr<fts::PreparedFtsDocument> prepared) {
+    (void)prepared;
+    return insert(doc);
+  }
+
+  virtual Status update_prepared(
+      Doc &doc, std::unique_ptr<fts::PreparedFtsDocument> prepared) {
+    (void)prepared;
+    return update(doc);
+  }
+
+  virtual Status upsert_prepared(
+      Doc &doc, std::unique_ptr<fts::PreparedFtsDocument> prepared) {
+    (void)prepared;
+    return upsert(doc);
+  }
 
   // ---- Index queries and filters -----------------------------------------
   virtual Result<std::vector<fts::FtsResult>> fts_search(
