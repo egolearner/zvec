@@ -76,21 +76,41 @@ class LocalWalFile : public WalFile {
     return file_.size() > sizeof(header_);
   }
 
+  uint64_t file_size() const override {
+    return file_bytes_.load(std::memory_order_relaxed);
+  }
+
+  bool has_read_error() const override {
+    return !read_error_.empty();
+  }
+
+  const std::string &last_read_error() const override {
+    return read_error_;
+  }
+
  private:
   int write_record(WalRecord &record);
   int read_record(WalRecord &record);
+  bool is_zero_tail(uint64_t from_offset, uint64_t total_size);
+  bool truncate_tail(uint64_t valid_offset);
 
  private:
   ailego::File file_;
   const static int32_t LENGTH_SIZE{4};
   const static int32_t CRC_SIZE{4};
+  static constexpr uint64_t kMarkedWalVersion = 1U;
+  static constexpr uint32_t kFrameTrailer = 0x5A564543U;
 
  private:
   std::string wal_path_{};
   std::mutex file_mutex_;
+  std::string write_buf_;
   uint32_t max_docs_wal_flush_{0};
   std::atomic<uint64_t> docs_count_{0UL};
-  WalHeader header_;
+  std::atomic<uint64_t> file_bytes_{0UL};
+  WalHeader header_{};
+  uint64_t read_offset_{0};
+  std::string read_error_;
 
   bool opened_{false};
   bool read_only_{false};

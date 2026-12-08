@@ -254,8 +254,11 @@ BlockEvictionQueue::BlockEvictionQueue() {
       std::exchange(initial_queue_backing, &initial_backing_bytes_);
   auto restore =
       ScopeGuard::Make([previous] { initial_queue_backing = previous; });
+  // Start with the queue's default block pool so small cache budgets still
+  // admit data pages. Additional blocks are charged on enqueue.
+  evict_queues_.reserve(kQueueCount);
   for (size_t i = 0; i < kQueueCount; ++i) {
-    evict_queues_.emplace_back(kEvictQueueCapacity);
+    evict_queues_.emplace_back();
   }
 }
 

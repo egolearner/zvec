@@ -28,21 +28,11 @@
 #include "tokenizer/tokenizer_factory.h"
 #include "bm25_scorer.h"
 #include "fts_query_ast.h"
+#include "fts_reader.h"
+#include "fts_segment_file.h"
 
 
 namespace zvec::fts {
-
-/*! Single document in FTS query results.
- *
- *  Note: `doc_id` here is the GLOBAL doc_id */
-struct FtsResult {
-  uint64_t doc_id{0};
-  float score{0.0f};
-
-  bool operator>(const FtsResult &other) const {
-    return score > other.score;
-  }
-};
 
 /*! FTS column indexer
  *  Handles both read (search with BM25 + WAND) and write (insert / flush)
@@ -100,7 +90,13 @@ class FtsColumnIndexer {
                            rocksdb::ColumnFamilyHandle *max_tf_cf,
                            rocksdb::ColumnFamilyHandle *doc_len_cf,
                            rocksdb::ColumnFamilyHandle *stat_cf,
-                           BM25Params bm25_params = BM25Params{});
+                           BM25Params bm25_params = BM25Params{},
+                           std::shared_ptr<RocksdbContext> context_owner = {});
+
+  // Open an immutable custom field reader or a multi-run writing reader.
+  Result<void> open_reader(FtsFieldReader::Pointer reader);
+  Result<void> open_reader(std::string field_name,
+                           FtsSegmentReader::Ptr reader);
 
   /*! Release all CF pointers and reset internal state.
    *  Must be called before the underlying RocksdbStore is closed.
@@ -188,6 +184,9 @@ class FtsColumnIndexer {
   rocksdb::ColumnFamilyHandle *positions_cf() const {
     return positions_cf_;
   }
+  const FtsFieldReader::Pointer &custom_field() const {
+    return custom_field_;
+  }
 
  private:
   // --- Iterator tree construction (search internals) ---
@@ -197,11 +196,8 @@ class FtsColumnIndexer {
       const PhraseNode &phrase_node) const;
   Result<DocIteratorPtr> build_and_iterator(const AndNode &and_node) const;
   Result<DocIteratorPtr> build_or_iterator(const OrNode &or_node) const;
-  Result<DocIteratorPtr> create_term_iterator_from_raw(
-      const std::string &term, rocksdb::PinnableSlice raw_data,
-      float boost = 1.0f) const;
-  std::vector<rocksdb::PinnableSlice> batch_get_postings(
-      const std::vector<rocksdb::Slice> &terms) const;
+  Result<DocIteratorPtr> create_term_iterator(FtsReadTerm::Ptr term,
+                                              float boost = 1.0f) const;
 
   // --- Write helpers ---
   static void encode_varint(uint32_t value, std::string *output);
@@ -215,7 +211,11 @@ class FtsColumnIndexer {
   // --- Reader state ---
   std::string field_name_;
   RocksdbContext *ctx_{nullptr};
+  std::shared_ptr<RocksdbContext> context_owner_;
   BM25ScorerPtr scorer_;
+  FtsSegmentReader::Ptr reader_;
+  LegacyFtsReader::Ptr legacy_reader_;
+  FtsFieldReader::Pointer custom_field_;
 
   rocksdb::ColumnFamilyHandle *postings_cf_{nullptr};
   rocksdb::ColumnFamilyHandle *positions_cf_{nullptr};

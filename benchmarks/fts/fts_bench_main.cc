@@ -18,7 +18,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -26,9 +28,13 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/resource.h>
+#endif
 #include <gflags/gflags.h>
 #include <roaring/roaring.h>
 #include <zvec/ailego/encoding/json.h>
+#include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/doc.h>
@@ -36,16 +42,23 @@
 #include <zvec/db/options.h>
 #include <zvec/db/schema.h>
 #include "db/common/constants.h"
+#include "db/common/durable_file.h"
 #include "db/common/file_helper.h"
+#include "db/common/global_resource.h"
 #include "db/common/rocksdb_context.h"
+#include "db/common/typedef.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
+#include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/fts_column/fts_pipeline.h"
 #include "db/index/column/fts_column/fts_query_ast.h"
 #include "db/index/column/fts_column/fts_rocksdb_merge.h"
 #include "db/index/column/fts_column/fts_rocksdb_reducer.h"
 #include "db/index/column/fts_column/fts_types.h"
 #include "db/index/column/fts_column/fts_utils.h"
+#include "db/index/column/fts_column/fts_writing_index.h"
 #include "db/index/column/fts_column/posting/bitpacked_posting_list.h"
+#include "db/index/common/version_manager.h"
+#include "db/index/storage/wal/wal_file.h"
 
 namespace {
 
@@ -107,9 +120,19 @@ DEFINE_string(default_operator, "or",
               "match_string-style queries. Valid values: 'or' (union, default) "
               "or 'and' (intersection).");
 DEFINE_string(mode, "raw",
-              "Execution mode: 'raw' (default) operates directly on RocksDB "
-              "via FtsColumnIndexer; 'db' operates through "
-              "the zvec Collection API (CreateAndOpen / insert / query).");
+              "Execution mode: 'raw', 'db', or 'index' (rocksdb vs custom).");
+DEFINE_string(index_format, "rocksdb", "Index mode: rocksdb or custom");
+DEFINE_string(index_writer, "rocksdb", "Mutable FTS backend: rocksdb or runs");
+DEFINE_bool(index_wal, false, "Append serialized docs to WAL during build");
+DEFINE_int32(index_active_mb, 64, "Active inverted buffer budget in MiB");
+DEFINE_int32(index_soft_runs, 8, "Start merging adjacent runs at this count");
+DEFINE_int32(index_hard_runs, 16, "Maximum number of live disk runs");
+DEFINE_int32(index_probe_every, 0, "Search writing index every N rows");
+DEFINE_bool(index_mmap, false, "Custom index benchmark read mode");
+DEFINE_bool(index_phrase, false, "Match query tokens as one ordered phrase");
+DEFINE_int32(index_passes, 1, "Index benchmark query passes in one process");
+DEFINE_int32(index_cache_mb, 64, "Custom buffer pool budget in MiB");
+DEFINE_string(result_file, "", "Exact query results TSV (doc:score_bits)");
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1788,6 +1811,467 @@ static int do_stats() {
 }
 
 
+static double bench_elapsed_ms(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+static uint64_t bench_dir_bytes(const std::string &path) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (fs::is_regular_file(path, ec)) {
+    return fs::file_size(path, ec);
+  }
+  uint64_t total = 0;
+  for (const auto &e : fs::recursive_directory_iterator(path, ec)) {
+    if (e.is_regular_file(ec)) {
+      total += e.file_size(ec);
+    }
+  }
+  return total;
+}
+
+static Status bench_sync_tree(const std::string &dir) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  for (const auto &e : fs::directory_iterator(dir, ec)) {
+    if (e.is_regular_file(ec)) {
+      auto s = DurableFile::Sync(e.path().string());
+      if (!s.ok()) {
+        return s;
+      }
+    }
+  }
+  return DurableFile::SyncDirectory(dir);
+}
+
+static void bench_report_rusage() {
+#if defined(__APPLE__) || defined(__linux__)
+  struct rusage ru{};
+  if (getrusage(RUSAGE_SELF, &ru) == 0) {
+    double rss_bytes = static_cast<double>(ru.ru_maxrss);
+#if defined(__linux__)
+    rss_bytes *= 1024.0;
+#endif
+    const double user_s = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6;
+    const double sys_s = ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6;
+    std::cout << "METRIC\tpeak_rss_bytes\t" << static_cast<uint64_t>(rss_bytes)
+              << "\nMETRIC\tuser_cpu_s\t" << user_s << "\nMETRIC\tsys_cpu_s\t"
+              << sys_s << '\n';
+  }
+#endif
+}
+
+static FtsColumnIndexerPtr wrap_writing_reader(FtsWritingIndex &wi,
+                                               const std::string &field) {
+  auto r = wi.field_reader(field);
+  if (!r) {
+    return nullptr;
+  }
+  auto col = std::make_shared<FtsColumnIndexer>();
+  if (!col->open_reader(field, *r)) {
+    return nullptr;
+  }
+  return col;
+}
+
+static Status run_index_queries(
+    const FieldSchema &field,
+    const std::function<FtsColumnIndexerPtr()> &open_col) {
+  if (FLAGS_query.empty() || FLAGS_result_file.empty()) {
+    return Status::InvalidArgument(
+        "Index search requires query and result_file");
+  }
+  auto fts_params =
+      std::dynamic_pointer_cast<zvec::FtsIndexParams>(field.index_params());
+  auto pipeline = detail::AcquireFtsPipeline(*fts_params);
+  if (!pipeline) {
+    return pipeline.error();
+  }
+  std::ifstream in(FLAGS_query);
+  if (!in) {
+    return Status::InvalidArgument("Cannot open queries: ", FLAGS_query);
+  }
+  std::vector<std::pair<std::string, std::string>> queries;
+  std::string line;
+  while (std::getline(in, line)) {
+    std::unordered_map<std::string, std::string> q;
+    if (!parse_jsonl_line(line, &q) || !q.count("text")) {
+      return Status::InvalidArgument("Invalid query JSONL record");
+    }
+    queries.emplace_back(q["_id"], q["text"]);
+    if (FLAGS_max_queries > 0 &&
+        queries.size() >= static_cast<size_t>(FLAGS_max_queries)) {
+      break;
+    }
+  }
+  fts::FtsQueryParams params;
+  params.topk = FLAGS_topk;
+  for (int pass = 0; pass < FLAGS_index_passes; ++pass) {
+    std::vector<std::vector<FtsResult>> results(queries.size());
+    std::vector<double> lat_us(queries.size(), 0.0);
+    std::atomic<size_t> next{0};
+    Status first_err;
+    std::mutex err_mtx;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto worker = [&]() {
+      while (true) {
+        size_t i = next.fetch_add(1, std::memory_order_relaxed);
+        if (i >= queries.size()) {
+          break;
+        }
+        const auto qs = std::chrono::steady_clock::now();
+        auto tokens = (*pipeline)->process(queries[i].second);
+        FtsAstNodePtr ast;
+        if (!tokens.empty()) {
+          if (FLAGS_index_phrase) {
+            auto pn = std::make_unique<PhraseNode>();
+            for (const auto &tk : tokens) {
+              pn->terms.push_back(tk.text);
+            }
+            ast = std::move(pn);
+          } else {
+            ast = build_query_ast_from_tokens(tokens, FLAGS_default_operator);
+          }
+        }
+        if (ast) {
+          auto col = open_col();
+          auto r = col ? col->search(*ast, params)
+                       : tl::unexpected(Status::InternalError("Null reader"));
+          if (!r) {
+            std::lock_guard lk(err_mtx);
+            if (first_err.ok()) {
+              first_err = r.error();
+            }
+            return;
+          }
+          results[i] = std::move(*r);
+        }
+        lat_us[i] = bench_elapsed_ms(qs) * 1000.0;
+      }
+    };
+    const int nthreads = std::max(1, FLAGS_threads);
+    if (nthreads == 1) {
+      worker();
+    } else {
+      std::vector<std::thread> pool;
+      for (int t = 0; t < nthreads; ++t) {
+        pool.emplace_back(worker);
+      }
+      for (auto &th : pool) {
+        th.join();
+      }
+    }
+    if (!first_err.ok()) {
+      return first_err;
+    }
+    const double total_ms = bench_elapsed_ms(t0);
+    std::sort(lat_us.begin(), lat_us.end());
+    auto pct = [&](double p) {
+      size_t idx =
+          std::min(lat_us.size() - 1, static_cast<size_t>(lat_us.size() * p));
+      return lat_us[idx];
+    };
+    std::cout << "PASS\t" << pass << "\tqps\t"
+              << (queries.size() * 1000.0 / total_ms) << "\ttotal_ms\t"
+              << total_ms << "\tp50_us\t" << pct(0.50) << "\tp95_us\t"
+              << pct(0.95) << "\tp99_us\t" << pct(0.99) << '\n';
+    std::ofstream out(FLAGS_result_file + ".pass" + std::to_string(pass));
+    for (size_t i = 0; i < queries.size(); ++i) {
+      out << queries[i].first << '\t';
+      for (const auto &hit : results[i]) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &hit.score, sizeof(bits));
+        out << hit.doc_id << ':' << bits << ',';
+      }
+      out << '\n';
+    }
+  }
+  return Status::OK();
+}
+
+static Status run_index_build(bool search_writing) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::remove_all(FLAGS_index, ec);
+  fs::create_directories(FLAGS_index, ec);
+  auto fts_params = build_fts_index_params(FLAGS_extra_params);
+  auto field = make_fts_field_schema(FLAGS_field, fts_params);
+  CollectionSchema schema("bench");
+  CHECK_RETURN_STATUS(schema.add_field(field));
+  FieldSchemaPtrList fields{field};
+  auto retirement = FtsRetirementQueue::ForDirectory(FLAGS_index);
+
+  FtsWritingIndex::Ptr writer;
+  FtsIndexer::Ptr legacy;
+  const std::string mutable_path = FileHelper::MakeFtsIndexPath(FLAGS_index, 0);
+  if (FLAGS_index_writer == "runs") {
+    FtsWritingOptions opts;
+    opts.active_bytes = static_cast<size_t>(FLAGS_index_active_mb) << 20;
+    opts.soft_runs = static_cast<size_t>(FLAGS_index_soft_runs);
+    opts.hard_runs = static_cast<size_t>(FLAGS_index_hard_runs);
+    auto wi = FtsWritingIndex::Open(FLAGS_index, 0, 0, FLAGS_index_mmap, schema,
+                                    retirement, opts);
+    if (!wi) {
+      return wi.error();
+    }
+    writer = std::move(*wi);
+  } else {
+    legacy = FtsIndexer::CreateAndOpen(mutable_path, fields, true, false);
+    if (!legacy) {
+      return Status::InternalError("Cannot create legacy FTS index");
+    }
+  }
+
+  WalFilePtr wal;
+  if (FLAGS_index_wal) {
+    WalOptions wo;
+    wo.create_new = true;
+    wo.use_completion_marker = (writer != nullptr);
+    const std::string wp = FileHelper::MakeEpochWalPath(FLAGS_index, 1);
+    if (WalFile::CreateAndOpen(wp, wo, &wal) != 0) {
+      return Status::InternalError("Cannot open benchmark WAL");
+    }
+  }
+
+  std::ifstream corpus(FLAGS_corpus);
+  if (!corpus) {
+    return Status::InvalidArgument("Cannot open corpus: ", FLAGS_corpus);
+  }
+  std::ofstream ids(FLAGS_index + "/ids.tsv");
+  auto pipeline = detail::AcquireFtsPipeline(*fts_params);
+  if (!pipeline) {
+    return pipeline.error();
+  }
+
+  uint64_t rows = 0;
+  uint64_t probes = 0;
+  double probe_ms = 0.0;
+  std::string line;
+  const auto t0 = std::chrono::steady_clock::now();
+  FtsWritingIndex::Fields vals(1);
+  while (std::getline(corpus, line)) {
+    std::unordered_map<std::string, std::string> rec;
+    if (!parse_jsonl_line(line, &rec) || !rec.count("text")) {
+      return Status::InvalidArgument("Invalid corpus line at row ", rows);
+    }
+    std::string content = rec["title"].empty()
+                              ? std::move(rec["text"])
+                              : rec["title"] + " " + rec["text"];
+    if (writer) {
+      vals[0] = std::string_view(content);
+      auto prep = writer->prepare(vals);
+      if (!prep) {
+        return prep.error();
+      }
+      if (wal) {
+        Doc d;
+        d.set_pk(rec["_id"]);
+        d.set_operator(Operator::INSERT);
+        d.set(FLAGS_field, content);
+        auto bytes = d.serialize();
+        if (wal->append(std::string(bytes.begin(), bytes.end())) != 0) {
+          writer->cancel(std::move(*prep));
+          return Status::InternalError("WAL append failed");
+        }
+      }
+      auto s = writer->apply(**prep);
+      writer->cancel(std::move(*prep));
+      CHECK_RETURN_STATUS(s);
+    } else {
+      if (wal) {
+        Doc d;
+        d.set_pk(rec["_id"]);
+        d.set_operator(Operator::INSERT);
+        d.set(FLAGS_field, content);
+        auto bytes = d.serialize();
+        if (wal->append(std::string(bytes.begin(), bytes.end())) != 0) {
+          return Status::InternalError("WAL append failed");
+        }
+      }
+      CHECK_RETURN_STATUS(legacy->insert(FLAGS_field, rows, content));
+    }
+    ids << rows << '\t' << rec["_id"] << '\n';
+    ++rows;
+    if (FLAGS_index_probe_every > 0 && rows % FLAGS_index_probe_every == 0) {
+      const auto ps = std::chrono::steady_clock::now();
+      auto tks = (*pipeline)->process(content);
+      if (!tks.empty()) {
+        auto col = writer ? wrap_writing_reader(*writer, FLAGS_field)
+                          : legacy->get(FLAGS_field);
+        fts::FtsQueryParams qp;
+        qp.topk = FLAGS_topk;
+        auto hits = col->search(TermNode(tks.front().text), qp);
+        if (!hits || hits->empty()) {
+          return Status::InternalError("Writing probe missed present term");
+        }
+        ++probes;
+      }
+      probe_ms += bench_elapsed_ms(ps);
+    }
+  }
+  ids.close();
+  if (search_writing) {
+    std::cout << "METRIC\ttotal_docs\t" << rows
+              << "\nMETRIC\tingest_before_search_ms\t" << bench_elapsed_ms(t0)
+              << '\n';
+    return run_index_queries(*field, [&]() {
+      return writer ? wrap_writing_reader(*writer, FLAGS_field)
+                    : legacy->get(FLAGS_field);
+    });
+  }
+  const double ingest_only = bench_elapsed_ms(t0);
+  if (wal && wal->flush() != 0) {
+    return Status::InternalError("WAL flush failed");
+  }
+  const auto flush_t0 = std::chrono::steady_clock::now();
+  // When sealing custom runs with 0 intermediate runs, seal() writes straight
+  // from active buffer (skipping redundant run file); still support explicit
+  // flush timing parity when multi-run or rocksdb.
+  if (legacy) {
+    CHECK_RETURN_STATUS(legacy->flush());
+  }
+  const double flush_ms = bench_elapsed_ms(flush_t0);
+  const double ingest_flush_ms = bench_elapsed_ms(t0);
+
+  const auto seal_t0 = std::chrono::steady_clock::now();
+  BlockMeta block{0,        BlockType::FTS_INDEX,        0,
+                  rows - 1, static_cast<uint32_t>(rows), {FLAGS_field}};
+  FtsIndexer::Ptr sealed_idx;
+  uint64_t total_tokens = 0;
+  if (FLAGS_index_format == "custom") {
+    FtsIndexer::CustomTarget target{FLAGS_index, 0, block, FLAGS_index_mmap};
+    if (writer) {
+      auto sr = writer->seal(0, 1);
+      if (!sr) {
+        return sr.error();
+      }
+      auto adopted = FtsIndexer::AdoptCustom(target, fields, std::move(*sr));
+      if (!adopted) {
+        return adopted.error();
+      }
+      sealed_idx = std::move(*adopted);
+    } else {
+      auto conv = legacy->prepare_custom(target, fields, retirement);
+      if (!conv) {
+        return conv.error();
+      }
+      sealed_idx = std::move(*conv);
+    }
+    block = *sealed_idx->custom_block();
+    total_tokens = sealed_idx->get(FLAGS_field)->total_tokens();
+  } else {
+    CHECK_RETURN_STATUS(legacy->seal_all());
+    CHECK_RETURN_STATUS(legacy->flush());
+    total_tokens = legacy->get(FLAGS_field)->total_tokens();
+    CHECK_RETURN_STATUS(legacy->close());
+  }
+  CHECK_RETURN_STATUS(bench_sync_tree(FLAGS_index));
+  const double seal_ms = bench_elapsed_ms(seal_t0);
+
+  Version desc;
+  desc.set_schema(schema);
+  desc.set_enable_mmap(FLAGS_index_mmap);
+  auto sm = std::make_shared<SegmentMeta>(0);
+  sm->add_persisted_block(block);
+  CHECK_RETURN_STATUS(desc.add_persisted_segment_meta(sm));
+  CHECK_RETURN_STATUS(Version::Save(FLAGS_index + "/benchmark.manifest", desc));
+  CHECK_RETURN_STATUS(bench_sync_tree(FLAGS_index));
+  if (sealed_idx) {
+    sealed_idx->preserve_files();
+    if (writer) {
+      std::cout << "METRIC\trun_flushes\t" << writer->flush_count()
+                << "\nMETRIC\trun_merges\t" << writer->merge_count() << '\n';
+      writer->retire_checkpoint();
+      writer.reset();
+      retirement->retry();
+    } else {
+      legacy.reset();
+      fs::remove_all(mutable_path, ec);
+    }
+  }
+  const uint64_t wal_bytes = wal ? wal->file_size() : 0;
+  if (wal) {
+    wal->remove();
+  }
+  const uint64_t final_bytes = sealed_idx
+                                   ? bench_dir_bytes(sealed_idx->working_dir())
+                                   : bench_dir_bytes(mutable_path);
+  std::cout << std::setprecision(9) << "METRIC\trows\t" << rows
+            << "\nMETRIC\ttotal_tokens\t" << total_tokens
+            << "\nMETRIC\twal_file_bytes\t" << wal_bytes
+            << "\nMETRIC\tingest_before_flush_ms\t" << ingest_only
+            << "\nMETRIC\tflush_ms\t" << flush_ms
+            << "\nMETRIC\tingest_flush_ms\t" << ingest_flush_ms
+            << "\nMETRIC\tseal_sync_ms\t" << seal_ms
+            << "\nMETRIC\tprobe_count\t" << probes << "\nMETRIC\tprobe_ms\t"
+            << probe_ms << "\nMETRIC\tfinal_index_bytes\t" << final_bytes
+            << "\nMETRIC\tbuild_total_ms\t" << bench_elapsed_ms(t0) << '\n';
+  return Status::OK();
+}
+
+static int do_index_bench(const std::string &cmd) {
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
+  if (FLAGS_index_cache_mb > 0) {
+    ailego::MemoryLimitPool::get_instance().init(
+        static_cast<size_t>(FLAGS_index_cache_mb) << 20);
+  }
+  Status s;
+  if (cmd == "build" || cmd == "search-writing") {
+    s = run_index_build(cmd == "search-writing");
+  } else if (cmd == "search" || cmd == "stats") {
+    Version desc;
+    s = Version::Load(FLAGS_index + "/benchmark.manifest", &desc);
+    if (s.ok()) {
+      const auto block =
+          desc.persisted_segment_metas()[0]->persisted_blocks()[0];
+      const auto fields = desc.schema().fts_fields();
+      const auto fn = fields[0]->name();
+      const auto t0 = std::chrono::steady_clock::now();
+      FtsIndexer::Ptr idx;
+      if (block.fts_base_) {
+        auto r = FtsIndexer::OpenCustom(
+            {FLAGS_index, 0, block, FLAGS_index_mmap}, fields,
+            FtsRetirementQueue::ForDirectory(FLAGS_index));
+        if (!r) {
+          s = r.error();
+        } else {
+          idx = std::move(*r);
+        }
+      } else {
+        idx = FtsIndexer::CreateAndOpen(
+            FileHelper::MakeFtsIndexPath(FLAGS_index, 0), fields, false, true);
+        if (!idx) {
+          s = Status::InternalError("Cannot reopen legacy index");
+        }
+      }
+      if (s.ok()) {
+        std::cout << "METRIC\topen_ms\t" << bench_elapsed_ms(t0)
+                  << "\nMETRIC\ttotal_docs\t" << idx->get(fn)->total_docs()
+                  << "\nMETRIC\ttotal_tokens\t" << idx->get(fn)->total_tokens()
+                  << '\n';
+        if (cmd == "stats" && idx->container()) {
+          for (const auto &sec : idx->container()->metadata().sections) {
+            std::cout << "SECTION\t" << sec.name << '\t' << sec.length << '\n';
+          }
+        } else if (cmd == "search") {
+          auto col = idx->get(fn);
+          s = run_index_queries(*fields[0], [&]() { return col; });
+        }
+      }
+    }
+  } else {
+    s = Status::InvalidArgument("Unknown index cmd: ", cmd);
+  }
+  if (!s.ok()) {
+    std::cerr << s.message() << std::endl;
+    return 1;
+  }
+  bench_report_rusage();
+  return 0;
+}
+
 int main(int argc, char *argv[]) {
   gflags::ParseCommandLineFlags(&argc, &argv, false);
 
@@ -1820,6 +2304,10 @@ int main(int argc, char *argv[]) {
     }
   }
 
+
+  if (FLAGS_mode == "index") {
+    return do_index_bench(cmd);
+  }
 
   // Validate -mode flag
   const bool db_mode = (FLAGS_mode == "db");

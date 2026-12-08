@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <zvec/db/status.h>
 #include "db/index/common/index_filter.h"
 
 namespace zvec::fts {
@@ -115,6 +116,10 @@ class DocIterator {
   };
   virtual BlockMaxInfo block_max_info_for(uint32_t /*target*/) const {
     return {max_score(), NO_MORE_DOCS};
+  }
+
+  virtual Status status() const {
+    return Status::OK();
   }
 };
 

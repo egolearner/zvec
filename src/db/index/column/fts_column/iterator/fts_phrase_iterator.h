@@ -15,69 +15,46 @@
 #pragma once
 
 #include <cstdint>
-#include <memory>
-#include <string>
 #include <vector>
-#include "db/common/rocksdb_context.h"
-#include "fts_conjunction_iterator.h"
 #include "fts_doc_iterator.h"
-#include "../bm25_scorer.h"
+#include "../fts_reader.h"
 
 namespace zvec::fts {
 
-/*! Phrase document iterator (two-phase)
- *
- *  Internally wraps a ConjunctionIterator for phase-1 doc_id intersection.
- *  Phase-2 matches() reads position payloads and checks adjacency.
+/*! Phrase document iterator (two-phase).
+ *  Wraps a ConjunctionIterator over the phrase's TermDocIterators and reuses
+ *  their already-positioned FtsReadPosting cursors to check position adjacency.
  */
 class PhraseDocIterator : public DocIterator {
  public:
-  /*! Construct a phrase iterator.
-   *  \param conjunction   ConjunctionIterator over all terms in the phrase
-   *  \param terms         Processed (tokenized) term strings in phrase order
-   *  \param positions_cf  $POS column family for reading position lists
-   */
-  PhraseDocIterator(DocIteratorPtr conjunction, std::vector<std::string> terms,
-                    RocksdbContext *ctx,
-                    rocksdb::ColumnFamilyHandle *positions_cf);
+  // `postings` holds non-owning pointers (owned by `conjunction`) in phrase
+  // slot order; repeated phrase terms may point to distinct or shared cursors.
+  PhraseDocIterator(DocIteratorPtr conjunction,
+                    std::vector<FtsReadPosting *> postings);
 
   uint32_t next_doc() override;
-  //! Internal-driven filter skip: delegates to the inner conjunction so the
-  //! expensive phase-2 verify_phrase_positions() ($POS CF reads) is never
-  //! run on filtered docs.
   uint32_t next_doc(const zvec::IndexFilter *filter) override;
   uint32_t advance(uint32_t target) override;
-
-  //! Phase-2: verify position adjacency for the current document.
-  //! Reads position lists from $POS CF (deferred IO).
   bool matches() override;
-
   float score() override;
   uint64_t cost() const override;
   float max_score() const override;
-
+  Status status() const override {
+    return status_.ok() ? conjunction_->status() : status_;
+  }
   void set_min_competitive_score(float min_score) override {
     conjunction_->set_min_competitive_score(min_score);
   }
 
  private:
-  // Verify that terms appear at consecutive positions in the document.
-  // Issues a single MultiGet across the unique terms in the phrase, decodes
-  // every position list once, then validates adjacency entirely in memory.
-  bool verify_phrase_positions(uint32_t doc_id) const;
+  bool verify_phrase_positions();
 
-  // Decode varint delta-encoded position list out of a RocksDB value slice.
-  static std::vector<uint32_t> decode_positions(const rocksdb::Slice &data);
-
- private:
   DocIteratorPtr conjunction_;
-  std::vector<std::string> terms_;
-  RocksdbContext *ctx_;
-  rocksdb::ColumnFamilyHandle *positions_cf_;
-  // Cache matches() result per doc_id to avoid redundant $POS MultiGet when
-  // DisjunctionIterator calls matches() from both matches() and score().
+  std::vector<FtsReadPosting *> postings_;
+  std::vector<std::vector<uint32_t>> pos_bufs_;
   uint32_t cached_matches_doc_id_{NO_MORE_DOCS};
   bool cached_matches_result_{false};
+  Status status_;
 };
 
 }  // namespace zvec::fts

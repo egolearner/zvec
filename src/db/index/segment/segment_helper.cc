@@ -152,8 +152,13 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
 
   LOG_INFO("Compacted vector index");
 
+  const SegmentID fts_seg_id = task.final_segment_id_ != 0
+                                   ? task.final_segment_id_
+                                   : task.output_segment_id_;
   s = ReduceFts(schema, input_segments, output_segment_path,
-                delete_row_id_bitmap, block_id_generator, &block_metas);
+                delete_row_id_bitmap, block_id_generator, &block_metas,
+                fts_seg_id, doc_count, task.prefer_custom_fts_,
+                task.enable_mmap_);
   CHECK_RETURN_STATUS(s);
 
   LOG_INFO("Compacted fts index");
@@ -1009,12 +1014,15 @@ arrow::Status SegmentHelper::FilterRecordBatch(
   return arrow::Status::OK();
 }
 
-Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
-                                const std::vector<Segment::Ptr> &input_segments,
-                                const std::string &output_segment_path,
-                                const roaring::Roaring &delete_row_id_bitmap,
-                                std::function<BlockID()> &block_id_generator,
-                                std::vector<BlockMeta> *output_block_metas) {
+Status SegmentHelper::ReduceFts(
+    const CollectionSchema::Ptr &schema,
+    const std::vector<Segment::Ptr> &input_segments,
+    const std::string &output_segment_path,
+    const roaring::Roaring &delete_row_id_bitmap,
+    std::function<BlockID()> &block_id_generator,
+    std::vector<BlockMeta> *output_block_metas, SegmentID output_segment_id,
+    uint32_t output_doc_count, bool prefer_custom_fts, bool enable_mmap,
+    const fts::FtsRetirementQueue::Pointer &fts_retirement) {
   if (!schema->has_fts_field()) {
     return Status::OK();
   }
@@ -1025,6 +1033,37 @@ Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
   auto fts_fields = schema->fts_fields();
 
   auto fts_block_id = block_id_generator();
+
+  bool use_custom = prefer_custom_fts;
+  if (!use_custom) {
+    for (const auto &seg : input_segments) {
+      if (seg && seg->has_custom_fts()) {
+        use_custom = true;
+        break;
+      }
+    }
+  }
+  if (use_custom) {
+    FtsIndexer::CustomTarget target;
+    target.segment_path = output_segment_path;
+    target.segment_id = output_segment_id;
+    target.enable_mmap = enable_mmap;
+    target.block.set_id(fts_block_id);
+    target.block.set_type(BlockType::FTS_INDEX);
+    target.block.set_doc_count(output_doc_count);
+    auto merged = FtsIndexer::PrepareMerged(
+        target, fts_fields, input_segments.size(),
+        [&](size_t idx, const FieldSchema::Ptr &field) {
+          return input_segments[idx]->open_fts_merge_source(*field);
+        },
+        delete_row_id_bitmap, fts::FtsMergePolicy::kCompact, fts_retirement);
+    if (!merged) {
+      return merged.error();
+    }
+    (*merged)->preserve_files();
+    output_block_metas->push_back(*(*merged)->custom_block());
+    return Status::OK();
+  }
 
   // Build the destination FTS RocksDB with the post-dump CF layout:
   // postings + positions per field, plus the shared stat CF.  Side CFs

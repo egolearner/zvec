@@ -116,6 +116,13 @@ Status IDMap::flush() {
 }
 
 
+Status IDMap::create_snapshot(const std::string &snapshot_dir) {
+  return opened_
+             ? rocksdb_context_.create_checkpoint(snapshot_dir)
+             : Status::FailedPrecondition("Cannot snapshot a closed ID map");
+}
+
+
 Status IDMap::upsert(const std::string &key, uint64_t doc_id) {
   if (!opened_) {
     return Status::InternalError();
@@ -134,8 +141,9 @@ Status IDMap::upsert(const std::string &key, uint64_t doc_id) {
 }
 
 
-void IDMap::remove(const std::string &key) {
-  rocksdb_context_.db_->Delete(rocksdb_context_.write_opts_, key);
+Status IDMap::remove(const std::string &key) {
+  auto s = rocksdb_context_.db_->Delete(rocksdb_context_.write_opts_, key);
+  return s.ok() ? Status::OK() : Status::InternalError(s.ToString());
 }
 
 

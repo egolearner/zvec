@@ -29,7 +29,7 @@ bool same_dedup_key(const FtsAstNode &a, const FtsAstNode &b) {
   if (a.type() != b.type()) {
     return false;
   }
-  if (a.must != b.must || a.must_not != b.must_not) {
+  if (a.must != b.must || a.must_not != b.must_not || a.should != b.should) {
     return false;
   }
   if (a.type() == FtsNodeType::TERM) {
@@ -93,7 +93,7 @@ bool can_inline_into_or(const FtsAstNode &child) {
   if (child.type() != FtsNodeType::OR) {
     return false;
   }
-  if (child.must || child.must_not) {
+  if (child.must || child.must_not || child.should) {
     return false;
   }
   const auto &inner = static_cast<const OrNode &>(child);
@@ -114,7 +114,7 @@ bool can_inline_into_and(const FtsAstNode &child) {
   if (child.type() != FtsNodeType::AND) {
     return false;
   }
-  if (child.must || child.must_not) {
+  if (child.must || child.must_not || child.should) {
     return false;
   }
   const auto &inner = static_cast<const AndNode &>(child);
@@ -179,6 +179,7 @@ FtsAstNodePtr make_empty_like(const FtsAstNode &original) {
   auto e = std::make_unique<EmptyNode>();
   e->must = original.must;
   e->must_not = original.must_not;
+  e->should = original.should;
   // Boost is meaningless on EmptyNode — it matches nothing — but keep the
   // value for round-trippable debug output.
   e->boost = original.boost;
@@ -190,7 +191,7 @@ FtsAstNodePtr make_empty_like(const FtsAstNode &original) {
 bool and_has_mustnot_conflict(const AndNode &n) {
   for (size_t i = 0; i < n.children.size(); ++i) {
     const auto &pi = n.children[i];
-    if (!pi || pi->must_not) {
+    if (!pi || pi->must_not || pi->should) {
       continue;
     }
     if (pi->type() != FtsNodeType::TERM && pi->type() != FtsNodeType::PHRASE) {
@@ -228,7 +229,7 @@ void simplify_and(FtsAstNodePtr &node) {
   //    a must_not EMPTY (i.e. "exclude nothing") is a no-op and is dropped.
   for (auto it = n.children.begin(); it != n.children.end();) {
     if ((*it)->type() == FtsNodeType::EMPTY) {
-      if ((*it)->must_not) {
+      if ((*it)->must_not || (*it)->should) {
         it = n.children.erase(it);
       } else {
         node = make_empty_like(n);
@@ -253,7 +254,7 @@ void simplify_and(FtsAstNodePtr &node) {
   //    subtract from — by convention this matches nothing.
   bool any_positive = false;
   for (const auto &c : n.children) {
-    if (!c->must_not) {
+    if (!c->must_not && !c->should) {
       any_positive = true;
       break;
     }

@@ -159,6 +159,32 @@ class BM25Scorer {
   float score_with_idf(float idf_value, uint32_t term_freq, uint32_t doc_len,
                        float boost) const;
 
+  // Fast inline BM25 payload evaluation using a precomputed `weight = boost *
+  // idf` and `avg_dl`, preserving the exact FP32 expression order.
+  static inline float score_payload(float weight, uint32_t term_freq,
+                                    uint32_t doc_len, BM25Params params,
+                                    float avg_dl) {
+    const float tf = static_cast<float>(term_freq);
+    const float doc_length = static_cast<float>(doc_len);
+    const float tf_norm =
+        tf * (params.k1 + 1.0f) /
+        (tf + params.k1 * (1.0f - params.b + params.b * doc_length / avg_dl));
+    return weight * tf_norm;
+  }
+
+  static inline float tf_norm(uint32_t term_freq, uint32_t doc_len,
+                              BM25Params params, float avg_dl) {
+    const float tf = static_cast<float>(term_freq);
+    const float doc_length = static_cast<float>(doc_len);
+    return tf * (params.k1 + 1.0f) /
+           (tf +
+            params.k1 * (1.0f - params.b + params.b * doc_length / avg_dl));
+  }
+
+  void score_batch(float idf_value, const uint32_t *term_freqs,
+                   const uint32_t *doc_lengths, size_t count, float boost,
+                   float *scores) const;
+
   /*! Update in-memory segment statistics (called by FtsColumnIndexer after
    *  each insert so that search() uses up-to-date stats for BM25 scoring)
    *  \param total_docs    Current total number of documents

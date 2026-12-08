@@ -27,6 +27,7 @@ struct WalOptions {
   uint32_t max_docs_wal_flush{0};
   bool create_new{false};
   bool read_only{false};
+  bool use_completion_marker{false};
 };
 
 class WalFile {
@@ -63,6 +64,19 @@ class WalFile {
   virtual int flush() = 0;
 
   virtual bool has_record() = 0;
+
+  virtual uint64_t file_size() const {
+    return 0;
+  }
+
+  virtual bool has_read_error() const {
+    return false;
+  }
+
+  virtual const std::string &last_read_error() const {
+    static const std::string kEmpty;
+    return kEmpty;
+  }
 };
 
 };  // namespace zvec

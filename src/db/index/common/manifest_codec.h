@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -46,6 +47,10 @@ struct ManifestData {
   uint32_t id_map_path_suffix{0};
   uint32_t delete_snapshot_path_suffix{0};
   uint32_t next_segment_id{0};
+  bool use_fts_runs{false};
+  bool prefer_sealed_fts{false};
+  bool requires_commit_record{false};
+  uint32_t writing_protocol{0};
 };
 
 //! Converts between ManifestData and its on-disk byte representation.
@@ -55,6 +60,9 @@ struct ManifestCodec {
 
   //! Parses a manifest. Returns an error for malformed input.
   static Status Decode(std::string_view buf, ManifestData *data);
+
+  //! Canonical SHA-256 identity of the FTS fields in `schema`.
+  static std::array<uint8_t, 32> SchemaIdentity(const CollectionSchema &schema);
 
   // The helpers below are exposed for unit testing so that each message can
   // be checked against the format independently.

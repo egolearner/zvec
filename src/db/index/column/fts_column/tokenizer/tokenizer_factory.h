@@ -36,6 +36,11 @@ class TokenizerPipeline {
    */
   std::vector<Token> process(const std::string &text) const;
 
+  /*! Stream analyzed tokens to \p sink without allocating Token vectors on
+   *  common pipelines (no filters or lowercase-only on ASCII text).
+   */
+  Status analyze_to(std::string_view text, const TokenSink &sink) const;
+
  private:
   TokenizerPtr tokenizer_;
   std::vector<TokenFilterPtr> filters_;

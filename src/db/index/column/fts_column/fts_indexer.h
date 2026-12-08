@@ -14,14 +14,23 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <roaring.hh>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
+#include "db/common/durable_file.h"
 #include "db/common/rocksdb_context.h"
+#include "db/index/common/meta.h"
 #include "fts_column_indexer.h"
+#include "fts_container.h"
+#include "fts_file_lifetime.h"
+#include "fts_merge.h"
+#include "fts_writing_index.h"
 
 namespace zvec {
 
@@ -39,9 +48,75 @@ class FtsIndexer {
 
   // Create a new fts.rocksdb or open an existing one. Returns nullptr on
   // failure.
-  static Ptr CreateAndOpen(const std::string &working_dir,
-                           const FieldSchemaPtrList &fts_fields, bool create,
-                           bool read_only = false);
+  static Ptr CreateAndOpen(
+      const std::string &working_dir, const FieldSchemaPtrList &fts_fields,
+      bool create, bool read_only = false,
+      const fts::FtsRetirementQueue::Pointer &retirement = {});
+
+  struct CustomTarget {
+    std::string segment_path;
+    SegmentID segment_id{0};
+    BlockMeta block;
+    bool enable_mmap{false};
+  };
+
+  static Result<Ptr> OpenCustom(
+      const CustomTarget &target, const FieldSchemaPtrList &fields,
+      const fts::FtsRetirementQueue::Pointer &retirement = {});
+
+  static Result<Ptr> AdoptCustom(const CustomTarget &target,
+                                 const FieldSchemaPtrList &fields,
+                                 fts::FtsSealResult sealed);
+
+  using FieldBuilder = std::function<Result<fts::format::FieldMetadata>(
+      fts::format::FieldMetadata, fts::FtsContainerWriter *, uint32_t)>;
+  static Result<Ptr> PrepareGeneration(
+      const CustomTarget &target, const FieldSchemaPtrList &fields,
+      const fts::FtsRetirementQueue::Pointer &retirement,
+      const FieldBuilder &build, bool verify_output = false,
+      const DurableFile::Hook &hook = {});
+
+  using OpenMergeSource = std::function<Result<fts::FtsFieldSource::Ptr>(
+      size_t segment, const FieldSchema::Ptr &field)>;
+  static Result<Ptr> PrepareMerged(
+      const CustomTarget &target, const FieldSchemaPtrList &fields,
+      size_t segment_count, const OpenMergeSource &open_source,
+      const roaring::Roaring &deletions, fts::FtsMergePolicy policy,
+      const fts::FtsRetirementQueue::Pointer &retirement,
+      bool verify_output = false, const DurableFile::Hook &hook = {});
+
+  // Convert this legacy RocksDB FtsIndexer (mutable or sealed) into a custom
+  // .zfts generation without mutating source CFs.
+  Result<Ptr> prepare_custom(
+      const CustomTarget &target, const FieldSchemaPtrList &fields,
+      const fts::FtsRetirementQueue::Pointer &retirement,
+      const std::function<fts::FtsPresenceSource(const std::string &)>
+          &presence_factory = {},
+      bool verify_output = false, const DurableFile::Hook &hook = {}) const;
+
+  Result<fts::FtsFieldSource::Ptr> open_source(
+      const FieldSchema &field, uint32_t rows,
+      const fts::FtsPresenceSource &presence = {}) const;
+
+  bool is_custom() const {
+    return custom_block_.has_value();
+  }
+  const std::optional<BlockMeta> &custom_block() const {
+    return custom_block_;
+  }
+  const fts::FtsContainerReader::Pointer &container() const {
+    return container_;
+  }
+  void preserve_files() {
+    if (file_owner_) {
+      file_owner_->preserve();
+    }
+  }
+  void retire_files() {
+    if (file_owner_) {
+      file_owner_->retire();
+    }
+  }
 
   // Get FtsColumnIndexer by field name.
   fts::FtsColumnIndexerPtr get(const std::string &field_name) const;
@@ -93,6 +168,9 @@ class FtsIndexer {
               bool read_only);
 
   std::string working_dir_;
+  fts::FtsFileOwner::Pointer file_owner_;
+  fts::FtsContainerReader::Pointer container_;
+  std::optional<BlockMeta> custom_block_;
   std::shared_ptr<RocksdbContext> fts_ctx_;
   std::unordered_map<std::string, fts::FtsColumnIndexerPtr> indexers_;
 };

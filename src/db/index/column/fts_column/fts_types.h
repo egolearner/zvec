@@ -15,12 +15,78 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <queue>
 #include <string>
 #include <vector>
 #include "db/index/common/index_filter.h"
 
 namespace zvec::fts {
+
+constexpr size_t kMaxQueryTerms = 1024;
+
+/*! Single document in FTS query results.
+ *
+ *  Note: `doc_id` here is the GLOBAL doc_id (or segment-local inside a
+ *  segment search before adding segment min_doc_id). */
+struct FtsResult {
+  uint64_t doc_id{0};
+  float score{0.0f};
+
+  bool operator>(const FtsResult &other) const {
+    return score > other.score;
+  }
+};
+
+struct FtsDocumentLength {
+  bool present{false};
+  uint32_t length{0};
+};
+
+struct FtsTopK {
+  std::priority_queue<FtsResult, std::vector<FtsResult>,
+                      std::greater<FtsResult>>
+      heap;
+  uint32_t topk{0};
+  float threshold{0.0f};
+  bool full{false};
+
+  explicit FtsTopK(uint32_t k) : topk(k) {}
+
+  bool push(uint32_t doc, float score) {
+    if (!(score > 0.0f)) {
+      return false;
+    }
+    if (!full) {
+      heap.push({doc, score});
+      if (heap.size() == topk) {
+        full = true;
+        threshold = heap.top().score;
+        return true;
+      }
+      return false;
+    }
+    if (score > threshold) {
+      heap.pop();
+      heap.push({doc, score});
+      if (heap.top().score > threshold) {
+        threshold = heap.top().score;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  std::vector<FtsResult> drain() {
+    std::vector<FtsResult> out(heap.size());
+    for (auto it = out.rbegin(); it != out.rend(); ++it) {
+      *it = heap.top();
+      heap.pop();
+    }
+    return out;
+  }
+};
 
 /*! FTS query parameters passed to FtsColumnIndexer::search(). */
 struct FtsQueryParams {
