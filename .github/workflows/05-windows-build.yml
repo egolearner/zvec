@@ -36,7 +36,8 @@ jobs:
       # Use a local disk sccache persisted via a single actions/cache archive
       # instead of SCCACHE_GHA_ENABLED (which creates ~2,000 GHA cache entries
       # per Windows job, thrashing the 10 GB repo quota and adding HTTP latency).
-      SCCACHE_DIR: ${{ runner.temp }}\sccache-cache
+      # SCCACHE_DIR is exported to GITHUB_ENV in the setup step below since
+      # runner.temp is only available in step contexts.
       SCCACHE_CACHE_SIZE: "2G"
       SCCACHE_IDLE_TIMEOUT: "3600"
 
@@ -63,7 +64,9 @@ jobs:
           $sha = (git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD).Trim()
           echo "sha=$sha" >> $env:GITHUB_OUTPUT
           $arrowDir = Join-Path $env:RUNNER_TEMP "zvec-arrow-cache"
+          $sccacheDir = Join-Path $env:RUNNER_TEMP "sccache-cache"
           echo "ARROW_CACHE_DIR=$arrowDir" >> $env:GITHUB_ENV
+          echo "SCCACHE_DIR=$sccacheDir" >> $env:GITHUB_ENV
         shell: powershell
 
       - name: Cache prebuilt Apache Arrow
