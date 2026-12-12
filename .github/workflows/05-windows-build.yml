@@ -144,28 +144,33 @@ jobs:
           $buildBenchmarks = if ("${{ matrix.platform }}" -eq "windows-2022") { "ON" } else { "OFF" }
           $arrowDirCMake = $env:ARROW_CACHE_DIR -replace '\\', '/'
 
-          # Prefer lld-link when available to accelerate linking 265 static test binaries.
+          # Prefer lld-link on x64 to accelerate linking 265 static test binaries.
+          # Keep MSVC link.exe on arm64 because lld-link's ARM64 SEH unwind tables
+          # break cross-DLL C++ exception unwinding in Python bindings.
           $linkerArgs = @()
-          $lldCandidate = $null
-          $lldCmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue
-          if ($lldCmd) {
-            $lldCandidate = $lldCmd.Source
-          } else {
-            foreach ($p in @(
-              "C:\Program Files\LLVM\bin\lld-link.exe",
-              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\lld-link.exe",
-              "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin\lld-link.exe",
-              "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\ARM64\bin\lld-link.exe"
-            )) {
-              if (Test-Path $p) { $lldCandidate = $p; break }
+          if ("${{ matrix.msvc_arch }}" -eq "x64") {
+            $lldCandidate = $null
+            $lldCmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+            if ($lldCmd) {
+              $lldCandidate = $lldCmd.Source
+            } else {
+              foreach ($p in @(
+                "C:\Program Files\LLVM\bin\lld-link.exe",
+                "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\lld-link.exe",
+                "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin\lld-link.exe"
+              )) {
+                if (Test-Path $p) { $lldCandidate = $p; break }
+              }
             }
-          }
-          if ($lldCandidate) {
-            $lldCMake = $lldCandidate -replace '\\', '/'
-            Write-Host "Using lld-link: $lldCMake"
-            $linkerArgs += "--config-settings=cmake.define.CMAKE_LINKER=$lldCMake"
+            if ($lldCandidate) {
+              $lldCMake = $lldCandidate -replace '\\', '/'
+              Write-Host "Using lld-link: $lldCMake"
+              $linkerArgs += "--config-settings=cmake.define.CMAKE_LINKER=$lldCMake"
+            } else {
+              Write-Host "lld-link not found; falling back to MSVC link.exe"
+            }
           } else {
-            Write-Host "lld-link not found; falling back to MSVC link.exe"
+            Write-Host "Using MSVC link.exe on ${{ matrix.msvc_arch }}"
           }
 
           python -m pip install -v . `
@@ -173,7 +178,6 @@ jobs:
             --config-settings="cmake.define.BUILD_BENCHMARKS=$buildBenchmarks" `
             --config-settings='cmake.define.ENABLE_WERROR=ON' `
             --config-settings="cmake.define.ZVEC_PREBUILT_ARROW_DIR=$arrowDirCMake" `
-            --config-settings='cmake.define.ZVEC_SHARD_SLOW_TESTS=ON' `
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=sccache' `
             --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=sccache' `
             @linkerArgs

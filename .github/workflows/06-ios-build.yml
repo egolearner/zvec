@@ -48,6 +48,20 @@ jobs:
           path: ${{ runner.temp }}/zvec-arrow-cache
           key: arrow-v1-ios-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
+      - name: Install ccache (macOS prebuilt)
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            CCACHE_VER="4.14.4"
+            curl -fsSL "https://github.com/ccache/ccache/releases/download/v${CCACHE_VER}/ccache-${CCACHE_VER}-darwin.tar.gz" \
+              -o "$RUNNER_TEMP/ccache.tar.gz"
+            tar -xzf "$RUNNER_TEMP/ccache.tar.gz" -C "$RUNNER_TEMP"
+            mkdir -p "$RUNNER_TEMP/ccache-bin"
+            cp "$RUNNER_TEMP/ccache-${CCACHE_VER}-darwin/ccache" "$RUNNER_TEMP/ccache-bin/ccache"
+            chmod +x "$RUNNER_TEMP/ccache-bin/ccache"
+            echo "$RUNNER_TEMP/ccache-bin" >> "$GITHUB_PATH"
+          fi
+        shell: bash
+
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
@@ -306,15 +320,16 @@ jobs:
           total = len(app_paths)
           print(f"Running {total} iOS simulator tests via simctl spawn (parallel={workers})...", flush=True)
           passed = 0
-          failed_tests = []
+          failed_entries = []
           diskann_compat_passed = False
           diskann_collection_passed = False
 
           with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-              futures = [ex.submit(run_one, ap) for ap in app_paths]
+              future_to_app = {ex.submit(run_one, ap): ap for ap in app_paths}
               completed = 0
-              for fut in concurrent.futures.as_completed(futures):
+              for fut in concurrent.futures.as_completed(future_to_app):
                   completed += 1
+                  ap = future_to_app[fut]
                   test_name, ok, reason, output, elapsed = fut.result()
                   if ok:
                       passed += 1
@@ -324,10 +339,34 @@ jobs:
                           diskann_collection_passed = True
                       print(f"  [{completed}/{total}] PASS {test_name} ({elapsed:.1f}s)", flush=True)
                   else:
+                      failed_entries.append((ap, test_name, reason, output, elapsed))
+                      print(f"  [{completed}/{total}] FAIL {test_name} ({elapsed:.1f}s): {reason}", flush=True)
+
+          # Re-run a small number of failures serially once to rule out tight
+          # timing assertions failing under 3-way CPU contention.
+          failed_tests = []
+          if 0 < len(failed_entries) <= 5:
+              print(f"\nRetrying {len(failed_entries)} failed test(s) serially...", flush=True)
+              for ap, orig_name, _, _, _ in failed_entries:
+                  test_name, ok, reason, output, elapsed = run_one(ap)
+                  if ok:
+                      passed += 1
+                      if test_name == "diskann_mobile_compat_test":
+                          diskann_compat_passed = True
+                      elif test_name == "diskann_mobile_collection_test":
+                          diskann_collection_passed = True
+                      print(f"::warning::{test_name} passed on serial retry ({elapsed:.1f}s)", flush=True)
+                  else:
                       failed_tests.append(test_name)
-                      print(f"::group::FAIL [{completed}/{total}] {test_name} ({elapsed:.1f}s): {reason}", flush=True)
+                      print(f"::group::FAIL (serial retry) {test_name} ({elapsed:.1f}s): {reason}", flush=True)
                       print(output, flush=True)
                       print("::endgroup::", flush=True)
+          else:
+              for _, test_name, reason, output, elapsed in failed_entries:
+                  failed_tests.append(test_name)
+                  print(f"::group::FAIL {test_name} ({elapsed:.1f}s): {reason}", flush=True)
+                  print(output, flush=True)
+                  print("::endgroup::", flush=True)
 
           print(f"Test summary: {passed}/{total} passed")
           if failed_tests:

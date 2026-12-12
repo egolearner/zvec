@@ -1263,6 +1263,11 @@ function(cc_test)
             COST ${ZVEC_TEST_COST_${CC_ARGS_NAME}}
           )
       endif()
+      if(DEFINED ZVEC_TEST_PROCESSORS_${CC_ARGS_NAME})
+        set_tests_properties(${_ZVEC_SHARD_NAME} PROPERTIES
+            PROCESSORS ${ZVEC_TEST_PROCESSORS_${CC_ARGS_NAME}}
+          )
+      endif()
     endforeach()
   else()
     add_test(
@@ -1273,6 +1278,11 @@ function(cc_test)
     if(DEFINED ZVEC_TEST_COST_${CC_ARGS_NAME})
       set_tests_properties(${CC_ARGS_NAME} PROPERTIES
           COST ${ZVEC_TEST_COST_${CC_ARGS_NAME}}
+        )
+    endif()
+    if(DEFINED ZVEC_TEST_PROCESSORS_${CC_ARGS_NAME})
+      set_tests_properties(${CC_ARGS_NAME} PROPERTIES
+          PROCESSORS ${ZVEC_TEST_PROCESSORS_${CC_ARGS_NAME}}
         )
     endif()
   endif()

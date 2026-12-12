@@ -122,7 +122,6 @@ jobs:
             --config-settings='cmake.define.BUILD_BENCHMARKS=OFF' \
             --config-settings='cmake.define.ENABLE_WERROR=ON' \
             --config-settings="cmake.define.ZVEC_PREBUILT_ARROW_DIR=${ARROW_CACHE_DIR}" \
-            --config-settings='cmake.define.ZVEC_SHARD_SLOW_TESTS=ON' \
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=ccache' \
             --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=ccache'
         shell: sh
@@ -316,7 +315,6 @@ jobs:
             --config-settings='cmake.define.BUILD_BENCHMARKS=OFF' \
             --config-settings='cmake.define.ENABLE_WERROR=ON' \
             --config-settings='cmake.define.ZVEC_PREBUILT_ARROW_DIR=/work/.arrow-cache' \
-            --config-settings='cmake.define.ZVEC_SHARD_SLOW_TESTS=ON' \
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=ccache' \
             --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=ccache'
         shell: bash
