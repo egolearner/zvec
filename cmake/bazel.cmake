@@ -339,6 +339,11 @@ if(NOT TARGET unittest)
       )
   endif()
 endif()
+# Build-only target for all unit test executables (allows CI to separate build
+# timing from ctest execution and run ctest with custom parallelism).
+if(NOT TARGET unittest_build)
+  add_custom_target(unittest_build)
+endif()
 
 # Directories of target output
 if(NOT CMAKE_ARCHIVE_OUTPUT_DIRECTORY)
@@ -1226,6 +1231,9 @@ function(cc_test)
       "${CC_ARGS_UNPARSED_ARGUMENTS}"
     )
   add_dependencies(unittest ${CC_ARGS_NAME})
+  if(TARGET unittest_build)
+    add_dependencies(unittest_build ${CC_ARGS_NAME})
+  endif()
   set(TEST_WORKING_DIR "${CMAKE_BINARY_DIR}/test_tmp/${CC_ARGS_NAME}")
   file(MAKE_DIRECTORY "${TEST_WORKING_DIR}")
   add_custom_target(
@@ -1234,11 +1242,40 @@ function(cc_test)
       WORKING_DIRECTORY ${TEST_WORKING_DIR}
       DEPENDS ${CC_ARGS_NAME}
     )
-  add_test(
-      NAME ${CC_ARGS_NAME}
-      COMMAND $<TARGET_FILE:${CC_ARGS_NAME}> "${CC_ARGS_ARGS}"
-      WORKING_DIRECTORY ${TEST_WORKING_DIR}
-    )
+  if(ZVEC_SHARD_SLOW_TESTS AND DEFINED ZVEC_TEST_SHARDS_${CC_ARGS_NAME} AND
+     ZVEC_TEST_SHARDS_${CC_ARGS_NAME} GREATER 1)
+    set(_ZVEC_NUM_SHARDS ${ZVEC_TEST_SHARDS_${CC_ARGS_NAME}})
+    math(EXPR _ZVEC_LAST_SHARD "${_ZVEC_NUM_SHARDS} - 1")
+    foreach(_ZVEC_SHARD_IDX RANGE 0 ${_ZVEC_LAST_SHARD})
+      set(_ZVEC_SHARD_NAME "${CC_ARGS_NAME}_shard_${_ZVEC_SHARD_IDX}")
+      set(_ZVEC_SHARD_DIR "${CMAKE_BINARY_DIR}/test_tmp/${_ZVEC_SHARD_NAME}")
+      file(MAKE_DIRECTORY "${_ZVEC_SHARD_DIR}")
+      add_test(
+          NAME ${_ZVEC_SHARD_NAME}
+          COMMAND $<TARGET_FILE:${CC_ARGS_NAME}> "${CC_ARGS_ARGS}"
+          WORKING_DIRECTORY ${_ZVEC_SHARD_DIR}
+        )
+      set_tests_properties(${_ZVEC_SHARD_NAME} PROPERTIES
+          ENVIRONMENT "GTEST_TOTAL_SHARDS=${_ZVEC_NUM_SHARDS};GTEST_SHARD_INDEX=${_ZVEC_SHARD_IDX}"
+        )
+      if(DEFINED ZVEC_TEST_COST_${CC_ARGS_NAME})
+        set_tests_properties(${_ZVEC_SHARD_NAME} PROPERTIES
+            COST ${ZVEC_TEST_COST_${CC_ARGS_NAME}}
+          )
+      endif()
+    endforeach()
+  else()
+    add_test(
+        NAME ${CC_ARGS_NAME}
+        COMMAND $<TARGET_FILE:${CC_ARGS_NAME}> "${CC_ARGS_ARGS}"
+        WORKING_DIRECTORY ${TEST_WORKING_DIR}
+      )
+    if(DEFINED ZVEC_TEST_COST_${CC_ARGS_NAME})
+      set_tests_properties(${CC_ARGS_NAME} PROPERTIES
+          COST ${ZVEC_TEST_COST_${CC_ARGS_NAME}}
+        )
+    endif()
+  endif()
 endfunction()
 
 ## Add existing test cases to a test suite
