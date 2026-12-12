@@ -34,15 +34,6 @@ set(ZVEC_TEST_COST_buffer_storage_write_test 90)
 set(ZVEC_TEST_COST_forward_filter_collection_test 80)
 set(ZVEC_TEST_COST_flat_sparse_searcher_test 80)
 
-# Reserve 2 CTest slots for heavy internally multi-threaded suites so parallel
-# CTest avoids 16-thread oversubscription and L3/disk thrashing on 4-core CI VMs.
-set(ZVEC_TEST_PROCESSORS_collection_test 2)
-set(ZVEC_TEST_PROCESSORS_diskann_searcher_test 2)
-set(ZVEC_TEST_PROCESSORS_hnsw_sparse_streamer_test 2)
-set(ZVEC_TEST_PROCESSORS_hnsw_turbo_index_test 2)
-set(ZVEC_TEST_PROCESSORS_optimize_recovery_test 2)
-set(ZVEC_TEST_PROCESSORS_segment_test 2)
-
 cc_directories(ailego)
 cc_directories(db)
 cc_directories(core)
