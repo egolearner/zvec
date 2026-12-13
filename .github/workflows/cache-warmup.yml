@@ -9,6 +9,7 @@ on:
     # unused-cache eviction TTL and pick up recent merges to `main`.
     - cron: '0 19 * * *'
   push:
+    # Temporary exp/ci-speedup trigger for fork verification; removed before PR update.
     branches: [ "main", "exp/ci-speedup" ]
     paths:
       - 'thirdparty/arrow/**'

@@ -601,7 +601,7 @@ jobs:
 
       # ── Step 5: build and run examples ─────────────────────────────────
       - name: 'Step 5: Build and run examples'
-        if: matrix.abi == 'x86_64'
+        if: matrix.abi == 'x86_64' && !inputs.build_only
         shell: bash
         env:
           BUILD_DIR: build_android_${{ matrix.abi }}
