@@ -218,14 +218,14 @@ void BatchTopK::reset(size_t k, float threshold, bool strict) {
              k <= kSmallLimit);
 }
 void BatchTopK::reset_impl(size_t k, float threshold, bool strict,
-                           batch_topk_internal::Isa isa, bool small) {
+                           batch_topk_internal::Isa isa, bool use_small) {
   if (k > (std::numeric_limits<size_t>::max() - 31) / 2)
     throw std::length_error("BatchTopK capacity overflow");
   const size_t capacity = std::max(size_t{32}, (2 * k + 31) & ~size_t{31});
-  const size_t item_size = small ? sizeof(Candidate) : sizeof(uint64_t);
+  const size_t item_size = use_small ? sizeof(Candidate) : sizeof(uint64_t);
   if (capacity > std::numeric_limits<size_t>::max() / item_size)
     throw std::length_error("BatchTopK allocation size overflow");
-  if (small) {
+  if (use_small) {
     if (capacity > kInlineCapacity && capacity > allocated_aos_capacity_) {
       allocated_entries_.reset(new Candidate[capacity]);
       allocated_aos_capacity_ = capacity;
@@ -253,9 +253,9 @@ void BatchTopK::reset_impl(size_t k, float threshold, bool strict,
   limit_ = k;
   size_ = 0;
   threshold_ = threshold;
-  small_ = small;
+  small_ = use_small;
   needs_finish_ = false;
-  ops_ = &batch_topk_internal::GetOps(isa, small);
+  ops_ = &batch_topk_internal::GetOps(isa, use_small);
   push_ = strict ? ops_->strict : ops_->inclusive;
 }
 void BatchTopK::compact_aos() {

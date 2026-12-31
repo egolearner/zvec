@@ -78,6 +78,14 @@ function(zvec_add_all_in_one_shared TARGET_NAME OUTPUT_NAME)
 
     set(stub "// Auto-generated stub for ${TARGET_NAME}\n")
     if(WIN32)
+        string(APPEND stub
+            "#ifndef WIN32_LEAN_AND_MEAN\n"
+            "#define WIN32_LEAN_AND_MEAN\n"
+            "#endif\n"
+            "#ifndef NOMINMAX\n"
+            "#define NOMINMAX\n"
+            "#endif\n"
+        )
         foreach(component IN LISTS ZVEC_ALLIN_EXPORT_COMPONENTS)
             foreach(header IN LISTS ZVEC_EXPORT_HEADERS_${component})
                 string(APPEND stub "#include <${header}>\n")
