@@ -48,9 +48,9 @@ class BatchTopK {
 
   // Reuses allocations. The initial bound is inclusive unless strict is set.
   // k == 0 accepts nothing; small selections need no dynamic allocation.
-  ZVEC_TURBO_API void reset(size_t k,
-                            float threshold = std::numeric_limits<float>::max(),
-                            bool strict = false);
+  ZVEC_TURBO_API void reset(
+      size_t k, float threshold = (std::numeric_limits<float>::max)(),
+      bool strict = false);
   // Nonempty inputs must be valid. Accepted values are copied, so callers may
   // reuse the input buffers immediately. IDs need not be ordered or unique.
   void push_block(const float *distances, const uint64_t *ids, size_t count) {
@@ -78,7 +78,7 @@ class BatchTopK {
   friend struct batch_topk_internal::Engine;
   using Push = void (*)(BatchTopK &, const float *, const uint64_t *, size_t);
   void reset_impl(size_t k, float threshold, bool strict,
-                  batch_topk_internal::Isa isa, bool small);
+                  batch_topk_internal::Isa isa, bool use_small);
   void compact_aos();
 
   static constexpr size_t kInlineCapacity = 128;
@@ -101,7 +101,7 @@ class BatchTopK {
   size_t capacity_{0};
   size_t limit_{0};
   size_t size_{0};
-  float threshold_{std::numeric_limits<float>::max()};
+  float threshold_{(std::numeric_limits<float>::max)()};
   bool small_{true};
   bool needs_finish_{false};
   const batch_topk_internal::Ops *ops_{nullptr};

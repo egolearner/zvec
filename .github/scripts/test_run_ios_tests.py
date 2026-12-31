@@ -1,4 +1,4 @@
-"""Unit tests for the iOS Simulator bundle smoke helper in run_ios_tests.py."""
+"""Unit tests for the iOS Simulator bundle smoke and sharded test runners."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import run_android_tests
 import run_ios_tests
 
 _GTEST_OK = (
@@ -30,8 +31,12 @@ class RunIosBundleSmokeTest(unittest.TestCase):
         )
 
     def test_select_bundle_smoke_app_falls_back_when_no_preferred(self) -> None:
-        apps = [Path("collection_test.app"), Path("c_api_test.app")]
+        apps = [Path("c_api_test.app"), Path("collection_test.app")]
         assert run_ios_tests._select_bundle_smoke_app(apps) == Path("c_api_test.app")
+
+    def test_sharded_apps_are_never_smoke_candidates(self) -> None:
+        apps = [Path(f"{name}.app") for name in run_ios_tests._SHARD_COUNTS]
+        assert run_ios_tests._select_bundle_smoke_app(apps) is None
 
     def test_read_bundle_id_valid_missing_and_invalid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -179,6 +184,102 @@ class RunIosBundleSmokeTest(unittest.TestCase):
             assert not ok
             assert "simctl install exited 2" in reason
             assert "Invalid Info.plist" in output
+
+
+class RunIosShardsTest(unittest.TestCase):
+    def test_spawn_all_shards_and_keep_serial_test_last(self) -> None:
+        expected_shards = {
+            **run_android_tests._SHARD_COUNTS,
+            "inverted_column_indexer_sequential_numbers_test": 4,
+        }
+        assert expected_shards == run_ios_tests._SHARD_COUNTS
+        with tempfile.TemporaryDirectory() as tmp:
+            apps = Path(tmp) / "bin"
+            for name in (
+                "fast_test",
+                "vector_page_table_test",
+                *run_ios_tests.REQUIRED_DISKANN_COUNTS,
+                *run_ios_tests._SHARD_COUNTS,
+            ):
+                app = apps / f"{name}.app"
+                app.mkdir(parents=True)
+                (app / name).touch()
+
+            def spawn(
+                cmd: list[str], **_kwargs: object
+            ) -> subprocess.CompletedProcess[str]:
+                name = Path(cmd[-1]).name
+                count = run_ios_tests.REQUIRED_DISKANN_COUNTS.get(name, 2)
+                output = (
+                    f"[==========] {count} tests from 1 test suite ran.\n"
+                    f"[  PASSED  ] {count} tests.\n"
+                )
+                return subprocess.CompletedProcess(cmd, 0, output)
+
+            with (
+                mock.patch.object(
+                    run_ios_tests,
+                    "_run_bundle_smoke",
+                    return_value=("fast_test", True, "", _GTEST_OK, 0.0),
+                ) as smoke,
+                mock.patch.object(
+                    run_ios_tests.subprocess, "run", side_effect=spawn
+                ) as run,
+            ):
+                assert run_ios_tests.main(["runner", "device", tmp, tmp, "4"]) == 0
+            smoke.assert_called_once_with("device", apps / "fast_test.app")
+            calls = run.call_args_list
+            assert Path(calls[-1].args[0][-1]).name == "vector_page_table_test"
+            seen = set()
+            for call in calls:
+                cmd = call.args[0]
+                assert cmd[:4] == ["xcrun", "simctl", "spawn", "device"]
+                name = Path(cmd[-1]).name
+                env = call.kwargs["env"]
+                if name not in run_ios_tests._SHARD_COUNTS:
+                    assert "SIMCTL_CHILD_GTEST_TOTAL_SHARDS" not in env
+                    assert "SIMCTL_CHILD_GTEST_SHARD_INDEX" not in env
+                    continue
+                assert env["SIMCTL_CHILD_GTEST_TOTAL_SHARDS"] == "4"
+                index = int(env["SIMCTL_CHILD_GTEST_SHARD_INDEX"])
+                seen.add((name, index))
+                work = Path(tmp) / "ios_sim_work" / f"{name}_shard_{index}_attempt_1"
+                assert (
+                    env["SIMCTL_CHILD_HOME"] == env["SIMCTL_CHILD_TMPDIR"] == str(work)
+                )
+                assert not work.exists()
+            assert seen == {
+                (name, i) for name in run_ios_tests._SHARD_COUNTS for i in range(4)
+            }
+            assert len(calls) == len(seen) + 3
+
+    def test_retry_preserves_shard_and_rejects_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = root / "segment_test.app"
+            app.mkdir()
+            (app / app.stem).touch()
+            results = [
+                subprocess.CompletedProcess([], 0, "truncated"),
+                subprocess.CompletedProcess([], 0, "[  FAILED  ] example\n"),
+            ]
+            with (
+                mock.patch.object(
+                    run_ios_tests.subprocess, "run", side_effect=results
+                ) as run,
+                mock.patch.object(run_ios_tests.time, "sleep"),
+            ):
+                name, ok, reason, _, _ = run_ios_tests._run_one("device", root, app, 2)
+            assert name == "segment_test_shard_2"
+            assert not ok
+            assert "failing" in reason
+            assert run.call_count == 2
+            for attempt, call in enumerate(run.call_args_list, 1):
+                env = call.kwargs["env"]
+                assert env["SIMCTL_CHILD_GTEST_SHARD_INDEX"] == "2"
+                assert env["SIMCTL_CHILD_TMPDIR"] == str(
+                    root / f"{name}_attempt_{attempt}"
+                )
 
 
 if __name__ == "__main__":

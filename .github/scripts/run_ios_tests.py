@@ -29,6 +29,7 @@ from mobile_test_summary import (
 # Schedule known slowest tests first to minimize parallel tail latency.
 _SLOW_PRIORITY: dict[str, int] = {
     "collection_test": 100,
+    "diskann_searcher_test": 98,
     "inverted_column_indexer_sequential_numbers_test": 95,
     "segment_test": 90,
     "multi_chunk_cluster_test": 80,
@@ -37,11 +38,22 @@ _SLOW_PRIORITY: dict[str, int] = {
     "add_column_batch_boundaries_test": 65,
     "inverted_column_indexer_array_numbers_test": 60,
     "hnsw_turbo_index_test": 55,
+    "forward_filter_collection_test": 52,
     "concurrent_read_test": 50,
     "buffer_storage_write_test": 45,
     "flat_streamer_buffer_time_test": 40,
     "flat_sparse_searcher_test": 35,
     "crc32c_test": 30,
+}
+
+_SHARD_COUNTS: dict[str, int] = {
+    "collection_test": 4,
+    "diskann_searcher_test": 4,
+    "hnsw_sparse_streamer_test": 4,
+    "segment_test": 4,
+    "hnsw_turbo_index_test": 4,
+    "forward_filter_collection_test": 4,
+    "inverted_column_indexer_sequential_numbers_test": 4,
 }
 
 # Suites with tight wall-clock deadline assertions run serially after the
@@ -58,18 +70,21 @@ def _emit(message: str) -> None:
     sys.stdout.flush()
 
 
-def _select_bundle_smoke_app(apps: list[Path]) -> Path:
+def _select_bundle_smoke_app(apps: list[Path]) -> Path | None:
     """Pick one fast representative app for simctl install/launch coverage."""
+    fallback = None
     for app_path in apps:
         name = app_path.name.removesuffix(".app")
+        if name in _SHARD_COUNTS or name in _SERIAL_ONLY:
+            continue
+        fallback = app_path
         if (
             name not in _SLOW_PRIORITY
-            and name not in _SERIAL_ONLY
             and name not in REQUIRED_DISKANN_COUNTS
             and name != "c_api_test"
         ):
             return app_path
-    return apps[-1]
+    return fallback
 
 
 def _read_bundle_id(app_path: Path) -> tuple[str | None, str]:
@@ -246,10 +261,13 @@ def _run_one(
     device_id: str,
     work_root: Path,
     app_path: Path,
+    shard: int = 0,
 ) -> tuple[str, bool, str, str, float]:
     t0 = time.monotonic()
-    test_name = app_path.name.removesuffix(".app")
-    binary_path = (app_path / test_name).resolve()
+    binary = app_path.name.removesuffix(".app")
+    binary_path = (app_path / binary).resolve()
+    count = _SHARD_COUNTS.get(binary, 1)
+    test_name = f"{binary}_shard_{shard}" if count > 1 else binary
     if not binary_path.is_file():
         return (test_name, False, f"missing binary {binary_path}", "", 0.0)
 
@@ -268,6 +286,9 @@ def _run_one(
         env["SIMCTL_CHILD_GTEST_COLOR"] = "no"
         env["SIMCTL_CHILD_TMPDIR"] = str(work_dir)
         env["SIMCTL_CHILD_HOME"] = str(work_dir)
+        if count > 1:
+            env["SIMCTL_CHILD_GTEST_TOTAL_SHARDS"] = str(count)
+            env["SIMCTL_CHILD_GTEST_SHARD_INDEX"] = str(shard)
 
         try:
             res = subprocess.run(
@@ -313,6 +334,34 @@ def _run_one(
     return _finalize_test_result(test_name, rc, output, time.monotonic() - t0)
 
 
+def _spawn_jobs(
+    apps: list[Path], smoke_app: Path
+) -> tuple[list[tuple[Path, int]], list[Path]]:
+    parallel_apps: list[Path] = []
+    serial_apps: list[Path] = []
+    for app_path in apps:
+        if app_path == smoke_app:
+            continue
+        if app_path.stem in _SERIAL_ONLY:
+            serial_apps.append(app_path)
+        else:
+            parallel_apps.append(app_path)
+
+    parallel_apps.sort(
+        key=lambda p: (
+            -_SLOW_PRIORITY.get(p.stem, 0),
+            p.name,
+        )
+    )
+
+    parallel_jobs = [
+        (app, shard)
+        for app in parallel_apps
+        for shard in range(_SHARD_COUNTS.get(app.stem, 1))
+    ]
+    return parallel_jobs, serial_apps
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 5:
         _emit("Usage: run_ios_tests.py <device_id> <build_dir> <runner_temp> <nproc>")
@@ -322,32 +371,16 @@ def main(argv: list[str]) -> int:
     workers = max(1, int(nproc_arg))
     build_bin_dir = Path(build_dir_arg) / "bin"
     app_paths = sorted(p for p in build_bin_dir.glob("*_test.app") if p.is_dir())
-    if not app_paths:
-        _emit("::error::No iOS test apps were discovered")
-        return 1
-
     smoke_app = _select_bundle_smoke_app(app_paths)
-    parallel_apps: list[Path] = []
-    serial_apps: list[Path] = []
-    for app_path in app_paths:
-        if app_path == smoke_app:
-            continue
-        if app_path.name.removesuffix(".app") in _SERIAL_ONLY:
-            serial_apps.append(app_path)
-        else:
-            parallel_apps.append(app_path)
-
-    parallel_apps.sort(
-        key=lambda p: (
-            -_SLOW_PRIORITY.get(p.name.removesuffix(".app"), 0),
-            p.name,
-        )
-    )
+    if smoke_app is None:
+        _emit("::error::No unsharded iOS test app discovered for the bundle smoke test")
+        return 1
+    parallel_jobs, serial_apps = _spawn_jobs(app_paths, smoke_app)
 
     work_root = Path(runner_temp_arg) / "ios_sim_work"
     work_root.mkdir(parents=True, exist_ok=True)
 
-    total = len(app_paths)
+    total = 1 + len(parallel_jobs) + len(serial_apps)
     _emit(
         f"Running 1 iOS bundle install/launch smoke test ({smoke_app.name}) "
         f"and {total - 1} tests via simctl spawn "
@@ -377,7 +410,8 @@ def main(argv: list[str]) -> int:
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
-            executor.submit(_run_one, device_id, work_root, ap) for ap in parallel_apps
+            executor.submit(_run_one, device_id, work_root, app, shard)
+            for app, shard in parallel_jobs
         ]
         for fut in concurrent.futures.as_completed(futures):
             record_result(fut.result())

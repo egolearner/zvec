@@ -45,6 +45,7 @@ on:
 concurrency:
   group: cache-warmup-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read

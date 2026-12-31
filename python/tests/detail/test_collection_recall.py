@@ -38,8 +38,6 @@ from fixture_helper import *
 from doc_helper import *
 from params_helper import *
 
-import time
-
 
 # ==================== helper ====================
 def batchdoc_and_check(collection: Collection, multiple_docs, operator="insert"):
@@ -231,8 +229,8 @@ def calculate_recall_at_k(
 
             query_result_list = collection.query(
                 Query(field_name=field_name, vector=query_vector),
-                topk=1024,
-                include_vector=True,
+                topk=max(k, 10),
+                include_vector=False,
             )
             retrieved_count = len(query_result_list)
 
@@ -436,13 +434,11 @@ class TestRecall:
         print(len(multiple_docs))
         # print(multiple_docs)
 
-        for i in range(10):
-            if i != 0:
-                pass
-                # print(multiple_docs[i * 1000:1000 * (i + 1)])
+        for i in range(0, len(multiple_docs), 1000):
+            # print(multiple_docs[i : i + 1000])
             batchdoc_and_check(
                 full_collection_new,
-                multiple_docs[i * 1000 : 1000 * (i + 1)],
+                multiple_docs[i : i + 1000],
                 operator="insert",
             )
 
@@ -465,8 +461,6 @@ class TestRecall:
         )
 
         full_collection_new.optimize(option=OptimizeOption())
-
-        time.sleep(2)
 
         query_vectors_map = {}
         for field_name in DEFAULT_VECTOR_FIELD_NAME.values():
@@ -643,13 +637,11 @@ class TestRecall:
         print(len(multiple_docs))
         # print(multiple_docs)
 
-        for i in range(10):
-            if i != 0:
-                pass
-                # print(multiple_docs[i * 1000:1000 * (i + 1)])
+        for i in range(0, len(multiple_docs), 1000):
+            # print(multiple_docs[i : i + 1000])
             batchdoc_and_check(
                 full_collection_new,
-                multiple_docs[i * 1000 : 1000 * (i + 1)],
+                multiple_docs[i : i + 1000],
                 operator="insert",
             )
 
@@ -672,8 +664,6 @@ class TestRecall:
         )
 
         full_collection_new.optimize(option=OptimizeOption())
-
-        time.sleep(2)
 
         query_vectors_map = {}
         for field_name in DEFAULT_VECTOR_FIELD_NAME.values():

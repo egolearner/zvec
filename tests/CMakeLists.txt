@@ -23,6 +23,16 @@ set(ZVEC_TEST_COST_buffer_storage_write_test 90)
 set(ZVEC_TEST_COST_forward_filter_collection_test 80)
 set(ZVEC_TEST_COST_flat_sparse_searcher_test 80)
 
+# Mobile runners discover one binary per test and schedule shards themselves.
+if(NOT ANDROID AND NOT IOS)
+    set(ZVEC_TEST_SHARDS_collection_test 4)
+    set(ZVEC_TEST_SHARDS_diskann_searcher_test 4)
+    set(ZVEC_TEST_SHARDS_hnsw_sparse_streamer_test 4)
+    set(ZVEC_TEST_SHARDS_segment_test 4)
+    set(ZVEC_TEST_SHARDS_hnsw_turbo_index_test 4)
+    set(ZVEC_TEST_SHARDS_forward_filter_collection_test 4)
+endif()
+
 if(IOS)
     # Compile once per SDK and link the constructor directly into each test.
     add_library(zvec_ios_test_sandbox OBJECT EXCLUDE_FROM_ALL ios_test_sandbox.cc)

@@ -18,6 +18,46 @@ cc_directory(binding)
 include(GNUInstallDirs)
 find_package(Threads REQUIRED)
 
+# Include inline API definitions in each component's Windows export stub.
+set(ZVEC_EXPORT_HEADERS_zvec
+    zvec/db/collection.h
+    zvec/db/config.h
+    zvec/db/doc.h
+    zvec/db/doc_iterator.h
+    zvec/db/index_params.h
+    zvec/db/query.h
+    zvec/db/query_params.h
+    zvec/db/reranker.h
+    zvec/db/schema.h
+    zvec/db/stats.h
+    zvec/db/status.h
+)
+set(ZVEC_EXPORT_HEADERS_zvec_ailego
+    zvec/ailego/buffer/block_eviction_queue.h
+    zvec/ailego/buffer/vector_page_table.h
+    zvec/ailego/container/params.h
+    zvec/ailego/io/file.h
+    zvec/ailego/io/mmap_file.h
+    zvec/ailego/logger/logger.h
+    zvec/ailego/parallel/thread_pool.h
+    zvec/ailego/parallel/worker_memory.h
+    zvec/ailego/utility/file_helper.h
+    zvec/ailego/utility/float_helper.h
+    zvec/ailego/utility/string_helper.h
+    zvec/ailego/utility/time_helper.h
+)
+set(ZVEC_EXPORT_HEADERS_zvec_core
+    zvec/core/interface/index.h
+    zvec/core/interface/index_factory.h
+    zvec/core/interface/index_param.h
+    zvec/core/interface/vector_source.h
+    core/utility/temporary_buffer_storage.h
+)
+set(ZVEC_EXPORT_HEADERS_zvec_turbo
+    zvec/turbo/batch_topk.h
+    zvec/turbo/turbo.h
+)
+
 function(zvec_add_all_in_one_shared TARGET_NAME OUTPUT_NAME)
     cmake_parse_arguments(ZVEC_ALLIN "" "" "LIBS;EXPORT_COMPONENTS" ${ARGN})
     if(NOT ZVEC_ALLIN_LIBS)
@@ -36,9 +76,24 @@ function(zvec_add_all_in_one_shared TARGET_NAME OUTPUT_NAME)
         endif()
     endforeach()
 
-    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/${TARGET_NAME}_stub.cc
-        "// Auto-generated stub for ${TARGET_NAME}\n"
-    )
+    set(stub "// Auto-generated stub for ${TARGET_NAME}\n")
+    if(WIN32)
+        string(APPEND stub
+            "#ifndef WIN32_LEAN_AND_MEAN\n"
+            "#define WIN32_LEAN_AND_MEAN\n"
+            "#endif\n"
+            "#ifndef NOMINMAX\n"
+            "#define NOMINMAX\n"
+            "#endif\n"
+        )
+        foreach(component IN LISTS ZVEC_ALLIN_EXPORT_COMPONENTS)
+            foreach(header IN LISTS ZVEC_EXPORT_HEADERS_${component})
+                string(APPEND stub "#include <${header}>\n")
+            endforeach()
+        endforeach()
+    endif()
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${TARGET_NAME}_stub.cc"
+        CONTENT "@stub@" @ONLY)
 
     add_library(${TARGET_NAME} SHARED
         ${CMAKE_CURRENT_BINARY_DIR}/${TARGET_NAME}_stub.cc
@@ -61,16 +116,21 @@ function(zvec_add_all_in_one_shared TARGET_NAME OUTPUT_NAME)
     target_compile_features(${TARGET_NAME} PUBLIC cxx_std_17)
 
     if(WIN32)
+        set(ZVEC_ALLIN_OBJECT_TARGETS)
         foreach(ZVEC_ALLIN_LIB ${ZVEC_ALLIN_LIBS})
             if(ZVEC_ALLIN_LIB IN_LIST ZVEC_ALLIN_EXPORT_COMPONENTS)
-                set(ZVEC_ALLIN_OBJECT_TARGET ${ZVEC_ALLIN_LIB}_export_objects)
+                get_target_property(objects ${ZVEC_ALLIN_LIB} ZVEC_EXPORT_OBJECT_TARGETS)
             else()
-                set(ZVEC_ALLIN_OBJECT_TARGET ${ZVEC_ALLIN_LIB}_objects)
+                get_target_property(objects ${ZVEC_ALLIN_LIB} ZVEC_STATIC_OBJECT_TARGETS)
             endif()
-            if(NOT TARGET ${ZVEC_ALLIN_OBJECT_TARGET})
+            if(NOT objects)
                 message(FATAL_ERROR
-                    "Object target ${ZVEC_ALLIN_OBJECT_TARGET} is required by ${TARGET_NAME}")
+                    "Object targets for ${ZVEC_ALLIN_LIB} are required by ${TARGET_NAME}")
             endif()
+            list(APPEND ZVEC_ALLIN_OBJECT_TARGETS ${objects})
+        endforeach()
+        list(REMOVE_DUPLICATES ZVEC_ALLIN_OBJECT_TARGETS)
+        foreach(ZVEC_ALLIN_OBJECT_TARGET IN LISTS ZVEC_ALLIN_OBJECT_TARGETS)
             target_sources(${TARGET_NAME} PRIVATE
                 $<TARGET_OBJECTS:${ZVEC_ALLIN_OBJECT_TARGET}>
             )
@@ -191,6 +251,10 @@ function(zvec_add_all_in_one_shared TARGET_NAME OUTPUT_NAME)
     if(ZVEC_ALLIN_USE_DEFS)
         list(REMOVE_DUPLICATES ZVEC_ALLIN_USE_DEFS)
         target_compile_definitions(${TARGET_NAME} INTERFACE ${ZVEC_ALLIN_USE_DEFS})
+        if(WIN32)
+            string(REPLACE "_USE_SHARED" "_BUILD_SHARED" build_defs "${ZVEC_ALLIN_USE_DEFS}")
+            target_compile_definitions(${TARGET_NAME} PRIVATE ${build_defs})
+        endif()
     endif()
 
     # Strip symbols in release builds to reduce library size.

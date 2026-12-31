@@ -1,7 +1,7 @@
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-  # A dylib can interpose calls bound to libSystem in core_utility.dylib.
+  # A dylib can interpose core_utility's calls to libSystem in the test executable.
   cc_library(
       NAME buffer_storage_directory_pwrite
       SHARED EXCLUDE

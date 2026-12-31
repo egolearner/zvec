@@ -336,6 +336,7 @@ if(WIN32 AND (BUILD_ZVEC_CORE_SHARED OR BUILD_ZVEC_SHARED))
   if(BUILD_ZVEC_CORE_SHARED)
     list(APPEND ZVEC_TURBO_LIBRARY_OPTIONS
       EXPORT_DEF ZVEC_TURBO_BUILD_SHARED
+      EXPORT_SRCS turbo.cc topk/batch_topk.cc
     )
   endif()
 endif()
@@ -360,7 +361,7 @@ cc_library(
 # target_include_directories, and STRICT turns Eigen's own warnings into errors.
 set(TURBO_EIGEN_INC
     ${PROJECT_ROOT_DIR}/thirdparty/RaBitQ-Library/RaBitQ-Library-0.10.1/include)
-foreach(_turbo_tgt zvec_turbo zvec_turbo_objects zvec_turbo_export_objects)
+foreach(_turbo_tgt zvec_turbo zvec_turbo_objects zvec_turbo_export_static_objects zvec_turbo_export_objects)
   if(TARGET ${_turbo_tgt})
     target_include_directories(${_turbo_tgt} SYSTEM PRIVATE ${TURBO_EIGEN_INC})
   endif()

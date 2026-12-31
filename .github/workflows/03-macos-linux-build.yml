@@ -245,13 +245,20 @@ jobs:
           test "$(uname -m)" = "x86_64"
           df -h /
           cd "$GITHUB_WORKSPACE/build"
-          test_regex='^(shared_api_test|c_api_test|diskann_.*_test)$'
+          test_regex='^(shared_api_test|c_api_test|diskann_.*_test(_shard_[0-9]+)?)$'
           # Build the same targets CTest will run, including tests added on main.
           test_targets=$(ctest --show-only=json-v1 -R "$test_regex" | python -c '
           import json
+          import re
           import sys
+          from pathlib import Path
 
-          names = [test["name"] for test in json.load(sys.stdin)["tests"]]
+          # CTest omits command while the executable is still missing.
+          names = dict.fromkeys(
+              Path(test["command"][0]).name if test.get("command")
+              else re.sub(r"_shard_[0-9]+$", "", test["name"])
+              for test in json.load(sys.stdin)["tests"]
+          )
           if not names:
               sys.exit("No macOS x64 compatibility tests registered")
           print(" ".join(names))
@@ -264,7 +271,7 @@ jobs:
         if: matrix.platform == 'macos-x64' && !inputs.build_only
         run: |
           cd "$GITHUB_WORKSPACE/build"
-          test_regex='^(shared_api_test|c_api_test|diskann_.*_test)$'
+          test_regex='^(shared_api_test|c_api_test|diskann_.*_test(_shard_[0-9]+)?)$'
           ctest --output-on-failure --no-tests=error -R "$test_regex" --parallel 1
         shell: bash
 

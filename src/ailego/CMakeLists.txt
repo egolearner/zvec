@@ -23,6 +23,12 @@ if(WIN32 AND
     list(APPEND ZVEC_AILEGO_LIBRARY_OPTIONS
         OBJECTS
         EXPORT_DEF ZVEC_AILEGO_BUILD_SHARED
+        EXPORT_SRCS
+            buffer/block_eviction_queue.cc buffer/vector_page_table.cc
+            container/params.cc io/file.cc logger/logger.cc
+            parallel/thread_pool.cc parallel/worker_memory.cc
+            utility/file_helper.cc utility/float_helper.cc
+            utility/string_helper.cc utility/time_helper.cc
     )
 endif()
 
