@@ -15,7 +15,8 @@
 ##        NAME <name>
 ##        [STATIC] [SHARED] [OBJECTS] [STRICT] [ALWAYS_LINK] [EXCLUDE] [PACKED]
 ##        [SRCS_NO_GLOB]
-##        SRCS <file1> [file2 ...]
+##        [SRCS <file1> [file2 ...]]
+##        [EXTRA_OBJECTS object_target1 ...]
 ##        [INCS dir1 ...]
 ##        [PUBINCS public_dir1 ...]
 ##        [DEFS DEF1=1 ...]
@@ -27,9 +28,11 @@
 ##        [PACKED_EXCLUDES pattern1 ...]
 ##        [VERSION <version>]
 ##        [EXPORT_DEF <definition>]
+##        [EXPORT_SRCS file1 ...]
 ##      )
 ##    OBJECTS creates <name>_objects for a static library. EXPORT_DEF also
-##    creates <name>_export_objects from the same sources and build settings.
+##    creates <name>_export_objects, optionally restricted to EXPORT_SRCS.
+##    EXTRA_OBJECTS embeds existing object libraries in the archive directly.
 ##
 ##  1.4. Build a C/C++ executable program
 ##    cc_binary(
@@ -311,6 +314,12 @@ include(CMakeParseArguments)
 # Using AppleClang instead of Clang (Compiler id)
 if(POLICY CMP0025)
   cmake_policy(SET CMP0025 NEW)
+endif()
+
+# Apple's linker rescans archives. Let CMake remove repeated transitive
+# libraries from the normal link line alongside scoped -force_load options.
+if(APPLE AND POLICY CMP0156)
+  cmake_policy(SET CMP0156 NEW)
 endif()
 
 # Enable unit testing
@@ -663,14 +672,6 @@ function(_has_own_static_variant _RESULT _NAME)
   endif()
 endfunction()
 
-## Add a static library backed by an object library.
-macro(_add_static_library_with_objects _NAME _OPTION)
-  add_library(${_NAME}_objects OBJECT ${_OPTION} ${ARGN})
-  add_library(
-      ${_NAME} STATIC ${_OPTION} $<TARGET_OBJECTS:${_NAME}_objects>
-    )
-endmacro()
-
 ## Link dependencies
 function(_targets_link_dependencies _NAME)
   foreach(LIB ${ARGN})
@@ -799,23 +800,21 @@ function(_target_link_libraries _NAME)
     endif()
 
     if(NOT MSVC)
-      if(ANDROID AND ANDROID_STL STREQUAL "c++_static")
-        # Keep the target in the normal link graph so CMake can resolve its
-        # transitive dependencies, but force-load the archive exactly once via
-        # a link option. Wrapping the target directly in --whole-archive here
-        # lets CMake emit another transitive occurrence later; lld then loads
-        # the same objects twice and reports duplicate symbols.
-        list(APPEND LINK_LIBS ${LIB})
-        list(APPEND ANDROID_WHOLEARCHIVE_OPTS
-             -Wl,--whole-archive,$<TARGET_FILE:${LIB}>,--no-whole-archive)
-      elseif(NOT ${CMAKE_SYSTEM_NAME} MATCHES "Darwin" AND NOT ${CMAKE_SYSTEM_NAME} MATCHES "iOS")
-        list(APPEND LINK_LIBS -Wl,--whole-archive ${LIB} -Wl,--no-whole-archive)
+      # Keep the target in the normal link graph so CMake can resolve its
+      # transitive dependencies, but force-load the archive exactly once via
+      # a link option. Wrapping the target directly in --whole-archive here
+      # lets CMake emit another transitive occurrence later; lld then loads
+      # the same objects twice and reports duplicate symbols.
+      list(APPEND LINK_LIBS ${LIB})
+      if(APPLE)
+        list(APPEND WHOLEARCHIVE_OPTS -Wl,-force_load,$<TARGET_FILE:${LIB}>)
       else()
-        list(APPEND LINK_LIBS -Wl,-force_load ${LIB})
+        list(APPEND WHOLEARCHIVE_OPTS
+             -Wl,--whole-archive,$<TARGET_FILE:${LIB}>,--no-whole-archive)
       endif()
     else()
       # TODO(windows): revert maybe
-      list(APPEND MSVC_WHOLEARCHIVE_OPTS /WHOLEARCHIVE:$<TARGET_FILE:${LIB}>)
+      list(APPEND WHOLEARCHIVE_OPTS /WHOLEARCHIVE:$<TARGET_FILE:${LIB}>)
       get_target_property(OTHER_LINK_LIBS ${LIB} INTERFACE_LINK_LIBRARIES)
       if(OTHER_LINK_LIBS)
         foreach(OTHER_LIB ${OTHER_LINK_LIBS})
@@ -834,11 +833,8 @@ function(_target_link_libraries _NAME)
   endforeach()
 
   target_link_libraries(${_NAME} ${LINK_LIBS})
-  if(ANDROID_WHOLEARCHIVE_OPTS)
-    target_link_options(${_NAME} PRIVATE ${ANDROID_WHOLEARCHIVE_OPTS})
-  endif()
-  if(MSVC_WHOLEARCHIVE_OPTS)
-    target_link_options(${_NAME} PRIVATE ${MSVC_WHOLEARCHIVE_OPTS})
+  if(WHOLEARCHIVE_OPTS)
+    target_link_options(${_NAME} PRIVATE ${WHOLEARCHIVE_OPTS})
   endif()
   if(LIBS_DEPS)
     add_dependencies(${_NAME} ${LIBS_DEPS})
@@ -980,7 +976,7 @@ function(cc_library)
     CC_ARGS
       "STATIC;SHARED;OBJECTS;EXCLUDE;PACKED;SRCS_NO_GLOB"
       "NAME;VERSION;EXPORT_DEF"
-      "SRCS;INCS;PUBINCS;DEFS;LIBS;CFLAGS;CXXFLAGS;LDFLAGS;DEPS;PACKED_EXCLUDES"
+      "SRCS;EXPORT_SRCS;EXTRA_OBJECTS;INCS;PUBINCS;DEFS;LIBS;CFLAGS;CXXFLAGS;LDFLAGS;DEPS;PACKED_EXCLUDES"
       ${ARGN}
   )
 
@@ -990,9 +986,6 @@ function(cc_library)
 
   if(CC_ARGS_SRCS_NO_GLOB)
     set(SOURCE_FILES ${CC_ARGS_SRCS})
-    if(NOT SOURCE_FILES)
-      message(FATAL_ERROR "No source files provided for ${CC_ARGS_NAME} (SRCS_NO_GLOB mode).")
-    endif()
   else()
     set(SOURCE_FILES "")
     foreach(_src IN LISTS CC_ARGS_SRCS)
@@ -1003,9 +996,9 @@ function(cc_library)
         list(APPEND SOURCE_FILES ${_globbed_srcs})
       endif()
     endforeach()
-    if(NOT SOURCE_FILES)
-      message(FATAL_ERROR "No source files found for ${CC_ARGS_NAME} after globbing.")
-    endif()
+  endif()
+  if(NOT SOURCE_FILES AND NOT CC_ARGS_EXTRA_OBJECTS)
+    message(FATAL_ERROR "No sources or object targets provided for ${CC_ARGS_NAME}.")
   endif()
 
   if(CC_ARGS_VERSION)
@@ -1017,16 +1010,52 @@ function(cc_library)
     set(EXCLUDE_OPTION EXCLUDE_FROM_ALL)
   endif()
 
-  if(CC_ARGS_OBJECTS AND (NOT CC_ARGS_STATIC OR CC_ARGS_SHARED))
-    message(FATAL_ERROR "OBJECTS requires a static-only cc_library target")
+  if((CC_ARGS_OBJECTS OR CC_ARGS_EXTRA_OBJECTS) AND (NOT CC_ARGS_STATIC OR CC_ARGS_SHARED))
+    message(FATAL_ERROR "OBJECTS and EXTRA_OBJECTS require a static-only cc_library target")
+  endif()
+  if(CC_ARGS_EXPORT_DEF AND NOT CC_ARGS_OBJECTS)
+    message(FATAL_ERROR "EXPORT_DEF requires OBJECTS for ${CC_ARGS_NAME}")
+  endif()
+  if(CC_ARGS_EXPORT_SRCS AND NOT CC_ARGS_EXPORT_DEF)
+    message(FATAL_ERROR "EXPORT_SRCS requires EXPORT_DEF for ${CC_ARGS_NAME}")
   endif()
 
+  set(STATIC_OBJECT_TARGETS)
+  set(EXPORT_OBJECT_TARGETS)
   if(CC_ARGS_SHARED AND CC_ARGS_STATIC)
     _add_library(${CC_ARGS_NAME} "${EXCLUDE_OPTION}" ${SOURCE_FILES})
   elseif(CC_ARGS_OBJECTS)
-    _add_static_library_with_objects(
-      ${CC_ARGS_NAME} "${EXCLUDE_OPTION}" ${SOURCE_FILES}
-    )
+    # Only sources defining DLL exports need two compilation variants.
+    if(CC_ARGS_EXPORT_SRCS)
+      _absolute_paths(SOURCE_FILES ${SOURCE_FILES})
+      _absolute_paths(EXPORT_FILES ${CC_ARGS_EXPORT_SRCS})
+      list(REMOVE_DUPLICATES EXPORT_FILES)
+      foreach(src IN LISTS EXPORT_FILES)
+        if(NOT src IN_LIST SOURCE_FILES)
+          message(FATAL_ERROR "${CC_ARGS_NAME}: EXPORT_SRCS entry not in SRCS: ${src}")
+        endif()
+      endforeach()
+      list(REMOVE_ITEM SOURCE_FILES ${EXPORT_FILES})
+      add_library(${CC_ARGS_NAME}_export_static_objects OBJECT ${EXCLUDE_OPTION} ${EXPORT_FILES})
+    else()
+      set(EXPORT_FILES ${SOURCE_FILES})
+    endif()
+    if(SOURCE_FILES)
+      add_library(${CC_ARGS_NAME}_objects OBJECT ${EXCLUDE_OPTION} ${SOURCE_FILES})
+      list(APPEND STATIC_OBJECT_TARGETS ${CC_ARGS_NAME}_objects)
+      if(NOT CC_ARGS_EXPORT_DEF OR CC_ARGS_EXPORT_SRCS)
+        list(APPEND EXPORT_OBJECT_TARGETS ${CC_ARGS_NAME}_objects)
+      endif()
+    endif()
+    if(CC_ARGS_EXPORT_SRCS)
+      list(APPEND STATIC_OBJECT_TARGETS ${CC_ARGS_NAME}_export_static_objects)
+    endif()
+    if(CC_ARGS_EXPORT_DEF)
+      add_library(${CC_ARGS_NAME}_export_objects OBJECT ${EXCLUDE_OPTION} ${EXPORT_FILES})
+      target_compile_definitions(${CC_ARGS_NAME}_export_objects PRIVATE ${CC_ARGS_EXPORT_DEF})
+      list(APPEND EXPORT_OBJECT_TARGETS ${CC_ARGS_NAME}_export_objects)
+    endif()
+    add_library(${CC_ARGS_NAME} STATIC ${EXCLUDE_OPTION})
   elseif(CC_ARGS_SHARED)
     add_library(${CC_ARGS_NAME} SHARED ${EXCLUDE_OPTION} ${SOURCE_FILES})
   elseif(CC_ARGS_STATIC)
@@ -1035,9 +1064,23 @@ function(cc_library)
     add_library(${CC_ARGS_NAME} ${EXCLUDE_OPTION} ${SOURCE_FILES})
   endif()
 
-  if(TARGET ${CC_ARGS_NAME}_objects)
+  if(CC_ARGS_OBJECTS OR CC_ARGS_EXTRA_OBJECTS)
+    list(APPEND STATIC_OBJECT_TARGETS ${CC_ARGS_EXTRA_OBJECTS})
+    list(APPEND EXPORT_OBJECT_TARGETS ${CC_ARGS_EXTRA_OBJECTS})
+    foreach(obj IN LISTS STATIC_OBJECT_TARGETS)
+      target_sources(${CC_ARGS_NAME} PRIVATE $<TARGET_OBJECTS:${obj}>)
+    endforeach()
+    set_target_properties(${CC_ARGS_NAME} PROPERTIES
+        ZVEC_STATIC_OBJECT_TARGETS "${STATIC_OBJECT_TARGETS}"
+        ZVEC_EXPORT_OBJECT_TARGETS "${EXPORT_OBJECT_TARGETS}")
+  endif()
+
+  foreach(obj ${CC_ARGS_NAME}_objects ${CC_ARGS_NAME}_export_static_objects ${CC_ARGS_NAME}_export_objects)
+    if(NOT TARGET ${obj})
+      continue()
+    endif()
     _cc_target_properties(
-        NAME "${CC_ARGS_NAME}_objects"
+        NAME "${obj}"
         INCS "${CC_ARGS_INCS};${CC_ARGS_PUBINCS}"
         DEFS "${CC_ARGS_DEFS}"
         LIBS "${CC_ARGS_LIBS}"
@@ -1047,27 +1090,7 @@ function(cc_library)
         DEPS "${CC_ARGS_DEPS}"
         "${CC_ARGS_UNPARSED_ARGUMENTS}"
     )
-  endif()
-
-  if(CC_ARGS_EXPORT_DEF)
-    if(NOT CC_ARGS_OBJECTS)
-      message(FATAL_ERROR "EXPORT_DEF requires OBJECTS for ${CC_ARGS_NAME}")
-    endif()
-    add_library(
-      ${CC_ARGS_NAME}_export_objects OBJECT ${EXCLUDE_OPTION} ${SOURCE_FILES}
-    )
-    _cc_target_properties(
-        NAME "${CC_ARGS_NAME}_export_objects"
-        INCS "${CC_ARGS_INCS};${CC_ARGS_PUBINCS}"
-        DEFS "${CC_ARGS_DEFS};${CC_ARGS_EXPORT_DEF}"
-        LIBS "${CC_ARGS_LIBS}"
-        CFLAGS "${CC_ARGS_CFLAGS}"
-        CXXFLAGS "${CC_ARGS_CXXFLAGS}"
-        LDFLAGS "${CC_ARGS_LDFLAGS}"
-        DEPS "${CC_ARGS_DEPS}"
-        "${CC_ARGS_UNPARSED_ARGUMENTS}"
-    )
-  endif()
+  endforeach()
 
   _has_own_static_variant(_CC_HAS_STATIC ${CC_ARGS_NAME})
   if(_CC_HAS_STATIC)
@@ -1242,16 +1265,32 @@ function(cc_test)
       WORKING_DIRECTORY ${TEST_WORKING_DIR}
       DEPENDS ${CC_ARGS_NAME}
     )
-  add_test(
-      NAME ${CC_ARGS_NAME}
-      COMMAND $<TARGET_FILE:${CC_ARGS_NAME}> "${CC_ARGS_ARGS}"
-      WORKING_DIRECTORY ${TEST_WORKING_DIR}
-    )
-  if(DEFINED ZVEC_TEST_COST_${CC_ARGS_NAME})
-    set_tests_properties(${CC_ARGS_NAME} PROPERTIES
-        COST ${ZVEC_TEST_COST_${CC_ARGS_NAME}}
-      )
+  # Keep unittest.<name> unsharded for direct local runs.
+  set(_shards "${ZVEC_TEST_SHARDS_${CC_ARGS_NAME}}")
+  if(NOT _shards GREATER 1)
+    set(_shards 1)
   endif()
+  math(EXPR _last "${_shards} - 1")
+  foreach(_idx RANGE ${_last})
+    set(_test ${CC_ARGS_NAME})
+    if(_shards GREATER 1)
+      string(APPEND _test "_shard_${_idx}")
+      set(TEST_WORKING_DIR "${CMAKE_BINARY_DIR}/test_tmp/${_test}")
+      file(MAKE_DIRECTORY "${TEST_WORKING_DIR}")
+    endif()
+    add_test(
+        NAME ${_test}
+        COMMAND $<TARGET_FILE:${CC_ARGS_NAME}> "${CC_ARGS_ARGS}"
+        WORKING_DIRECTORY ${TEST_WORKING_DIR}
+      )
+    if(_shards GREATER 1)
+      set_tests_properties(${_test} PROPERTIES
+          ENVIRONMENT "GTEST_TOTAL_SHARDS=${_shards};GTEST_SHARD_INDEX=${_idx}")
+    endif()
+    if(DEFINED ZVEC_TEST_COST_${CC_ARGS_NAME})
+      set_tests_properties(${_test} PROPERTIES COST ${ZVEC_TEST_COST_${CC_ARGS_NAME}})
+    endif()
+  endforeach()
 endfunction()
 
 ## Add existing test cases to a test suite

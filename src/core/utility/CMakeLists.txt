@@ -1,11 +1,6 @@
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 include(${PROJECT_ROOT_DIR}/cmake/option.cmake)
 
-if(NOT APPLE)
-  set(CORE_UTILITY_LDFLAGS
-      "-Wl,--exclude-libs,libparquet.a:libarrow.a:libarrow_bundled_dependencies.a")
-endif()
-
 # block_heap.cc uses AVX2 intrinsics (guarded by __AVX2__) for its
 # push_block fast path. When the host toolchain supports it, compile this
 # source with an AVX2-capable -march so the AVX2 codegen is enabled. On
@@ -26,12 +21,18 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH)
   endif()
 endif()
 
+set(CORE_UTILITY_OPTIONS)
+if(WIN32 AND BUILD_ZVEC_CORE_SHARED)
+  list(APPEND CORE_UTILITY_OPTIONS EXPORT_DEF ZVEC_CORE_BUILD_SHARED EXPORT_SRCS buffer_storage.cc)
+endif()
+
 cc_library(
-    NAME core_utility 
-    STATIC SHARED STRICT ALWAYS_LINK
+    NAME core_utility
+    STATIC OBJECTS STRICT ALWAYS_LINK EXCLUDE
+    ${CORE_UTILITY_OPTIONS}
     SRCS *.cc
     LIBS zvec_ailego core_framework zvec_turbo
     INCS . ${PROJECT_ROOT_DIR}/src/core
-    LDFLAGS "${CORE_UTILITY_LDFLAGS}"
     VERSION "${PROXIMA_ZVEC_VERSION}"
   )
+add_library(core_utility_static ALIAS core_utility)

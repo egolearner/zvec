@@ -13,6 +13,7 @@
 // limitations under the License.
 
 
+#include <algorithm>
 #include <csignal>
 #include <filesystem>
 #include <thread>
@@ -128,6 +129,36 @@ void RunOptimizerAndCrash(const std::string &path, int seconds) {
 }
 
 
+static void VerifyAllDocs(const Collection::Ptr &collection,
+                          uint64_t doc_count) {
+  constexpr uint64_t kVerifyBatchSize = 1000;
+  for (uint64_t start = 0; start < doc_count; start += kVerifyBatchSize) {
+    const auto end = std::min(start + kVerifyBatchSize, doc_count);
+    std::vector<std::string> pks;
+    std::vector<Doc> expected_docs;
+    pks.reserve(end - start);
+    expected_docs.reserve(end - start);
+    for (uint64_t doc_id = start; doc_id < end; ++doc_id) {
+      expected_docs.push_back(CreateTestDoc(doc_id, 0));
+      pks.push_back(expected_docs.back().pk());
+    }
+
+    auto res = collection->fetch(pks);
+    ASSERT_TRUE(res.has_value())
+        << "Failed to fetch batch starting at " << start;
+    const auto &map = res.value();
+    ASSERT_EQ(map.size(), expected_docs.size());
+    for (const auto &expected_doc : expected_docs) {
+      const auto &pk = expected_doc.pk();
+      ASSERT_NE(map.find(pk), map.end()) << "Missing doc[" << pk << "]";
+      ASSERT_NE(map.at(pk), nullptr) << "Null doc[" << pk << "]";
+      ASSERT_EQ(*map.at(pk), expected_doc)
+          << "Data mismatch for doc[" << pk << "]";
+    }
+  }
+}
+
+
 class OptimizeRecoveryTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -174,23 +205,7 @@ TEST_F(OptimizeRecoveryTest, CrashDuringOptimize) {
     auto collection = result.value();
     uint64_t doc_count{collection->stats().value().doc_count};
     ASSERT_EQ(doc_count, num_batches * batch_size);
-    for (uint64_t doc_id = 0; doc_id < doc_count; doc_id++) {
-      Doc expected_doc = CreateTestDoc(doc_id, 0);
-      std::vector<std::string> pks{};
-      pks.emplace_back(expected_doc.pk());
-      if (auto res = collection->fetch(pks); res) {
-        auto map = res.value();
-        if (map.find(expected_doc.pk()) == map.end()) {
-          FAIL() << "Returned map does not contain doc[" << expected_doc.pk()
-                 << "]";
-        }
-        const auto actual_doc = map.at(expected_doc.pk());
-        ASSERT_EQ(*actual_doc, expected_doc)
-            << "Data mismatch for doc[" << expected_doc.pk() << "]";
-      } else {
-        FAIL() << "Failed to fetch doc[" << expected_doc.pk() << "]";
-      }
-    }
+    ASSERT_NO_FATAL_FAILURE(VerifyAllDocs(collection, doc_count));
 
     SearchQuery query;
     query.topk_ = 10;
@@ -229,23 +244,7 @@ TEST_F(OptimizeRecoveryTest, CrashDuringOptimize) {
   auto collection = result.value();
   uint64_t doc_count{collection->stats().value().doc_count};
   ASSERT_EQ(doc_count, (num_batches + 500) * batch_size);
-  for (uint64_t doc_id = 0; doc_id < doc_count; doc_id++) {
-    Doc expected_doc = CreateTestDoc(doc_id, 0);
-    std::vector<std::string> pks{};
-    pks.emplace_back(expected_doc.pk());
-    if (auto res = collection->fetch(pks); res) {
-      auto map = res.value();
-      if (map.find(expected_doc.pk()) == map.end()) {
-        FAIL() << "Returned map does not contain doc[" << expected_doc.pk()
-               << "]";
-      }
-      const auto actual_doc = map.at(expected_doc.pk());
-      ASSERT_EQ(*actual_doc, expected_doc)
-          << "Data mismatch for doc[" << expected_doc.pk() << "]";
-    } else {
-      FAIL() << "Failed to fetch doc[" << expected_doc.pk() << "]";
-    }
-  }
+  ASSERT_NO_FATAL_FAILURE(VerifyAllDocs(collection, doc_count));
 
   SearchQuery query;
   query.topk_ = 10;

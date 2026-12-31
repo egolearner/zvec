@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import re
 import subprocess
 import sys
@@ -14,12 +15,14 @@ from mobile_test_summary import REQUIRED_DISKANN_COUNTS, verify_test_summary
 # Schedule known slowest tests first to minimize parallel tail latency.
 _SLOW_PRIORITY: dict[str, int] = {
     "collection_test": 100,
+    "diskann_searcher_test": 98,
     "segment_test": 95,
     "hnsw_sparse_streamer_test": 90,
     "readonly_close_test": 80,
     "write_recovery_test": 75,
     "flat_streamer_buffer_time_test": 70,
     "hnsw_turbo_index_test": 65,
+    "forward_filter_collection_test": 62,
     "concurrent_read_test": 60,
     "optimize_recovery_test": 55,
     "multi_chunk_cluster_test": 50,
@@ -27,6 +30,15 @@ _SLOW_PRIORITY: dict[str, int] = {
     "hnsw_streamer_test": 40,
     "flat_sparse_streamer_test": 35,
     "inverted_column_indexer_sequential_numbers_test": 30,
+}
+
+_SHARD_COUNTS: dict[str, int] = {
+    "collection_test": 4,
+    "diskann_searcher_test": 4,
+    "hnsw_sparse_streamer_test": 4,
+    "segment_test": 4,
+    "hnsw_turbo_index_test": 4,
+    "forward_filter_collection_test": 4,
 }
 
 _EXIT_CODE_RE = re.compile(r"EXIT_CODE=([0-9]+)")
@@ -38,32 +50,48 @@ def _emit(message: str) -> None:
     sys.stdout.flush()
 
 
-def _run_one(
-    device_test_dir: str,
-    device_lib_dir: str,
-    test_bin: Path,
-) -> tuple[str, bool, str, str, float]:
-    t0 = time.monotonic()
-    test_name = test_bin.name
-    device_path = f"{device_test_dir}/{test_name}"
-    # Give each test its own working directory to avoid name collisions.
-    work_dir = f"{device_test_dir}/workdir_{test_name}"
-
-    push_proc = subprocess.run(
+def _push(test_bin: Path, device_path: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         ["adb", "push", str(test_bin), device_path],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         check=False,
     )
-    if push_proc.returncode != 0:
-        return (
-            test_name,
-            False,
-            f"adb push failed (exit={push_proc.returncode})",
-            push_proc.stdout or "",
-            time.monotonic() - t0,
-        )
+
+
+def _run_one(
+    device_test_dir: str,
+    device_lib_dir: str,
+    test_bin: Path,
+    shard: int = 0,
+) -> tuple[str, bool, str, str, float]:
+    t0 = time.monotonic()
+    count = _SHARD_COUNTS.get(test_bin.name, 1)
+    test_name = f"{test_bin.name}_shard_{shard}" if count > 1 else test_bin.name
+    device_path = f"{device_test_dir}/{test_bin.name}"
+    # Give each test its own working directory to avoid name collisions.
+    work_dir = f"{device_test_dir}/workdir_{test_name}"
+    executable = device_path
+    setup = ""
+    shard_env = ""
+    cleanup = f"{device_path} {work_dir}"
+    if count > 1:
+        # A distinct argv[0] lets timeout cleanup kill just this shard.
+        executable = f"{work_dir}/{test_bin.name}"
+        setup = f"ln -sf {device_path} {executable} && "
+        shard_env = f"GTEST_TOTAL_SHARDS={count} GTEST_SHARD_INDEX={shard} "
+        cleanup = work_dir
+    else:
+        push_proc = _push(test_bin, device_path)
+        if push_proc.returncode != 0:
+            return (
+                test_name,
+                False,
+                f"adb push failed (exit={push_proc.returncode})",
+                push_proc.stdout or "",
+                time.monotonic() - t0,
+            )
 
     # Link/copy helper binaries into working directory so crash_recovery tests
     # (which fork+exec data_generator / collection_optimizer) can find them.
@@ -74,9 +102,9 @@ def _run_one(
         f"mkdir -p {work_dir} && "
         f"for h in {device_test_dir}/data_generator {device_test_dir}/collection_optimizer; do "
         f'if [ -f "$h" ]; then ln -sf "$h" {work_dir}/ || cp "$h" {work_dir}/; fi; done && '
-        f"chmod 755 {device_path} && "
-        f"(cd {work_dir} && GTEST_COLOR=no LD_LIBRARY_PATH={device_lib_dir} {device_path} 2>&1); "
-        f"rc=$?; rm -rf {device_path} {work_dir} 2>/dev/null || true; echo EXIT_CODE=$rc"
+        f"chmod 755 {device_path} && {setup}"
+        f"(cd {work_dir} && GTEST_COLOR=no {shard_env}LD_LIBRARY_PATH={device_lib_dir} {executable} 2>&1); "
+        f"rc=$?; rm -rf {cleanup} 2>/dev/null || true; echo EXIT_CODE=$rc"
     )
 
     timed_out = False
@@ -103,7 +131,7 @@ def _run_one(
             [
                 "adb",
                 "shell",
-                f"pkill -f {device_path}; rm -rf {device_path} {work_dir}",
+                f"pkill -f '^{executable}$'; rm -rf {cleanup}",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -127,7 +155,7 @@ def _run_one(
     elif exit_code != 0:
         passed, reason = False, f"exit={exit_code}"
     else:
-        passed, reason = verify_test_summary(test_name, clean_output)
+        passed, reason = verify_test_summary(test_bin.name, clean_output)
 
     return (test_name, passed, reason, clean_output, elapsed)
 
@@ -144,16 +172,34 @@ def main(argv: list[str]) -> int:
     test_bins = [Path(arg) for arg in argv[3:]]
     test_bins.sort(key=lambda p: (-_SLOW_PRIORITY.get(p.name, 0), p.name))
 
-    total = len(test_bins)
+    total = sum(_SHARD_COUNTS.get(tb.name, 1) for tb in test_bins)
     workers = _DEFAULT_WORKERS
     _emit(f"Running {total} unit tests on emulator (parallel={workers})...")
     passed_tests: set[str] = set()
     failed_names: list[str] = []
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+    # ExitStack unwinds in reverse order: wait for all workers before removing
+    # any shared binary, including on a failed push or worker exception.
+    with contextlib.ExitStack() as stack:
+        for tb in test_bins:
+            if tb.name not in _SHARD_COUNTS:
+                continue
+            device_path = f"{device_test_dir}/{tb.name}"
+            stack.callback(
+                subprocess.run, ["adb", "shell", "rm", "-f", device_path], check=False
+            )
+            push_proc = _push(tb, device_path)
+            if push_proc.returncode != 0:
+                _emit(f"adb push failed for {tb.name}: {push_proc.stdout}")
+                return 1
+
+        executor = stack.enter_context(
+            concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        )
         futures = [
-            executor.submit(_run_one, device_test_dir, device_lib_dir, tb)
+            executor.submit(_run_one, device_test_dir, device_lib_dir, tb, shard)
             for tb in test_bins
+            for shard in range(_SHARD_COUNTS.get(tb.name, 1))
         ]
         for fut in concurrent.futures.as_completed(futures):
             test_name, ok, reason, out, elapsed = fut.result()

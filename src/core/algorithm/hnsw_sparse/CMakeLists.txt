@@ -1,17 +1,12 @@
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 include(${PROJECT_ROOT_DIR}/cmake/option.cmake)
 
-if(NOT APPLE)
-  set(CORE_KNN_HNSW_SPARSE_LDFLAGS
-      "-Wl,--exclude-libs,libparquet.a:libarrow.a:libarrow_bundled_dependencies.a")
-endif()
-
 cc_library(
-    NAME core_knn_hnsw_sparse 
-    STATIC SHARED STRICT ALWAYS_LINK
+    NAME core_knn_hnsw_sparse
+    STATIC OBJECTS STRICT ALWAYS_LINK EXCLUDE
     SRCS *.cc
     LIBS core_framework sparsehash
     INCS . ${PROJECT_ROOT_DIR}/src/core ${PROJECT_ROOT_DIR}/src/core/algorithm
-    LDFLAGS "${CORE_KNN_HNSW_SPARSE_LDFLAGS}"
     VERSION "${PROXIMA_ZVEC_VERSION}"
   )
+add_library(core_knn_hnsw_sparse_static ALIAS core_knn_hnsw_sparse)
